@@ -1482,18 +1482,24 @@ mod tests {
                 payload.map(Payload::Lease),
             );
             assert!(msg.verify(), "the test sends only well-formed messages");
-            let event = UnwrappedMessage {
-                message: msg.clone(),
-                signature: None,
-                sender: self.trade.public_key(),
-                identity: self.identity.public_key(),
-                created_at: Timestamp::now(),
-            };
+            let event = self.unwrapped(msg.clone());
             if action == Action::Cancel {
                 assert!(names_a_lease(ctx, &msg).await);
                 return lease_cancel_action(ctx, msg, &event).await;
             }
             lease_action(ctx, &action, msg, &event).await
+        }
+
+        /// `msg` as the instance has it once unwrapped: from this party's trade key, under its
+        /// identity.
+        fn unwrapped(&self, msg: Message) -> UnwrappedMessage {
+            UnwrappedMessage {
+                message: msg,
+                signature: None,
+                sender: self.trade.public_key(),
+                identity: self.identity.public_key(),
+                created_at: Timestamp::now(),
+            }
         }
 
         /// The messages queued for this party's trade key, oldest first.
@@ -2108,18 +2114,14 @@ mod tests {
     }
 
     /// Past the offer's own expiry, a repeat still finds an order that was taken in time; one
-    /// nobody took is over, and its repeat is refused.
+    /// nobody took is over, and its repeat is refused. Both offers live a day, and the repeats
+    /// are looked up at explicit times around that expiry.
     #[tokio::test]
     async fn an_offer_sent_again_past_its_expiry_finds_a_taken_order_only() {
         let ctx = ctx().await;
         let (taken_seller, idle_seller, buyer) = (Party::new(), Party::new(), Party::new());
-        let expires_at = now() + 2;
-        let soon = |party: &Party| LeaseOffer {
-            expires_at,
-            ..party.offer()
-        };
-        let (taken_id, taken_offer) = offered_as(&ctx, &taken_seller, soon(&taken_seller)).await;
-        let (_, idle_offer) = offered_as(&ctx, &idle_seller, soon(&idle_seller)).await;
+        let (taken_id, taken_offer) = offered(&ctx, &taken_seller).await;
+        let (idle_id, idle_offer) = offered(&ctx, &idle_seller).await;
         let contract = buyer.contract(&taken_offer, 2_000_000);
         buyer
             .send(
@@ -2130,31 +2132,38 @@ mod tests {
             )
             .await
             .unwrap();
-        while now() <= expires_at {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-
-        taken_seller
-            .send(
-                &ctx,
+        let repeat = |seller: &Party, offer: &LeaseOffer| {
+            seller.unwrapped(Message::new_order(
+                None,
+                Some(7),
                 None,
                 Action::LeaseOffer,
-                Some(LeasePayload::Offer(taken_offer)),
-            )
-            .await
-            .unwrap();
-        let echo = taken_seller.inbox().await.pop().unwrap();
-        assert_eq!((echo.action, echo.id), (Action::LeaseOffer, Some(taken_id)));
+                Some(Payload::Lease(LeasePayload::Offer(offer.clone()))),
+            ))
+        };
+        let taken_event = repeat(&taken_seller, &taken_offer);
+        let idle_event = repeat(&idle_seller, &idle_offer);
+        let lookup = |offer: &LeaseOffer, event: &UnwrappedMessage, at: u64| {
+            let (offer, event) = (offer.clone(), event.clone());
+            let pool = ctx.pool();
+            async move { first_order_of_repeat(pool, &offer, Some(7), &event, at).await }
+        };
 
-        let idle = idle_seller
-            .send(
-                &ctx,
-                None,
-                Action::LeaseOffer,
-                Some(LeasePayload::Offer(idle_offer)),
-            )
-            .await;
-        assert_eq!(refused(idle), CantDoReason::NotAllowedByStatus);
+        let past = taken_offer.expires_at + 1;
+        assert_eq!(
+            lookup(&taken_offer, &taken_event, past).await.unwrap(),
+            Some(taken_id)
+        );
+        let before = idle_offer.expires_at - 1;
+        assert_eq!(
+            lookup(&idle_offer, &idle_event, before).await.unwrap(),
+            Some(idle_id)
+        );
+        let past = idle_offer.expires_at;
+        assert_eq!(
+            refused(lookup(&idle_offer, &idle_event, past).await.map(|_| ())),
+            CantDoReason::NotAllowedByStatus
+        );
         assert_eq!(offers_of(&ctx, &idle_seller).await, 1);
     }
 
