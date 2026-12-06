@@ -250,18 +250,69 @@ pub async fn lease_action(
     }
 }
 
+/// A request id as SQLite keeps it: its 64 bits as a signed integer. Request ids are only ever
+/// compared for equality, so every `u64` is kept exactly.
+fn stored_request_id(request_id: u64) -> i64 {
+    i64::from_ne_bytes(request_id.to_ne_bytes())
+}
+
+/// The order of an offer sent again: the same offer, byte for byte as stored, from the same
+/// seller identity (proven by the transport) and trade key, under the same request id. Its answer
+/// was lost, or this instance was down when it came and never read it (bipnip #83). `Some` while
+/// that order stands, taken or not, even past the offer's own expiry once taken. Refused with
+/// `NotAllowedByStatus` once it ended (canceled, or never taken before its expiry), which ends
+/// the seller's run. `None` for anything else: a new offer.
+async fn first_order_of_repeat(
+    pool: &SqlitePool,
+    offer: &LeaseOffer,
+    request_id: Option<u64>,
+    event: &UnwrappedMessage,
+    now: u64,
+) -> Result<Option<Uuid>, MostroError> {
+    let Some(request_id) = request_id else {
+        return Ok(None);
+    };
+    let json = serde_json::to_string(offer)
+        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+    let Some(row) = sqlx::query(
+        "SELECT id, status, expires_at FROM lease_offers WHERE seller_identity = ? \
+         AND seller_trade_pubkey = ? AND request_id = ? AND offer = ? \
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(event.identity.to_hex())
+    .bind(event.sender.to_hex())
+    .bind(stored_request_id(request_id))
+    .bind(&json)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("status").map_err(db_err)?;
+    let expires_at: i64 = row.try_get("expires_at").map_err(db_err)?;
+    let never_taken = status == PENDING && now as i64 >= expires_at;
+    if status == CANCELED || status == EXPIRED || never_taken {
+        return Err(refuse(CantDoReason::NotAllowedByStatus));
+    }
+    let id: String = row.try_get("id").map_err(db_err)?;
+    Uuid::parse_str(&id).map(Some).map_err(|_| {
+        MostroInternalErr(ServiceError::DbAccessError(
+            "a lease offer has a malformed id".into(),
+        ))
+    })
+}
+
 /// A seller publishes an offer. Checked: the terms over the whole capacity range, the lifetime,
 /// and that the seller's node binds the identity key the transport proved. The offer is stored
-/// and echoed back with its order id.
+/// and echoed back with its order id. The same offer sent again under the same request id gets
+/// that order back instead, before any other check: see [`first_order_of_repeat`] (bipnip #83).
 async fn lease_offer_action(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
-    if ctx.maintenance().is_enabled() {
-        return Err(refuse(CantDoReason::MaintenanceMode));
-    }
     let kind = msg.get_inner_message_kind();
     let LeasePayload::Offer(offer) = lease_payload(&msg)? else {
         return Err(refuse(CantDoReason::InvalidPayload));
@@ -269,10 +320,26 @@ async fn lease_offer_action(
     if kind.id.is_some() {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
+    let now = now();
+    let seller = event.identity.to_hex();
+    if let Some(first) = first_order_of_repeat(pool, offer, kind.request_id, event, now).await? {
+        enqueue_order_msg(
+            kind.request_id,
+            Some(first),
+            Action::LeaseOffer,
+            Some(Payload::Lease(LeasePayload::Offer(offer.clone()))),
+            event.sender,
+            None,
+        )
+        .await;
+        return Ok(());
+    }
+    if ctx.maintenance().is_enabled() {
+        return Err(refuse(CantDoReason::MaintenanceMode));
+    }
     offer
         .validate()
         .map_err(|_| refuse(CantDoReason::InvalidParameters))?;
-    let now = now();
     if offer.is_expired(now) || offer.expires_at > now.saturating_add(MAX_OFFER_LIFETIME_SECS) {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
@@ -281,10 +348,12 @@ async fn lease_offer_action(
     if !liquidity_bond::allowed(&liquidity_bond::settings(), offer.bond_sat) {
         return Err(refuse(CantDoReason::OutOfRangeSatsAmount));
     }
-    let seller = event.identity.to_hex();
     offer
         .check_binding(&seller, now)
         .map_err(|_| refuse(CantDoReason::NotAuthorized))?;
+    let json = serde_json::to_string(offer)
+        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+    let request_id = kind.request_id.map(stored_request_id);
     // The seller's node, as this instance's own node and the relays see it.
     let candidate = Candidate {
         node: offer
@@ -315,12 +384,10 @@ async fn lease_offer_action(
     }
 
     let id = Uuid::new_v4();
-    let json = serde_json::to_string(offer)
-        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
     sqlx::query(
         "INSERT INTO lease_offers \
          (id, seller_identity, seller_trade_pubkey, seller_node, network, offer, status, \
-          created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          created_at, expires_at, request_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(&seller)
@@ -331,6 +398,7 @@ async fn lease_offer_action(
     .bind(PENDING)
     .bind(now as i64)
     .bind(offer.expires_at as i64)
+    .bind(request_id)
     .execute(pool)
     .await
     .map_err(db_err)?;
@@ -1385,7 +1453,8 @@ mod tests {
             }
         }
 
-        /// Sends one lease action as this party and returns the handler's verdict.
+        /// Sends one lease action as this party, under request id 7, and returns the handler's
+        /// verdict.
         async fn send(
             &self,
             ctx: &AppContext,
@@ -1393,26 +1462,44 @@ mod tests {
             action: Action,
             payload: Option<LeasePayload>,
         ) -> Result<(), MostroError> {
+            self.send_as(ctx, id, Some(7), action, payload).await
+        }
+
+        /// [`Self::send`] under `request_id`.
+        async fn send_as(
+            &self,
+            ctx: &AppContext,
+            id: Option<Uuid>,
+            request_id: Option<u64>,
+            action: Action,
+            payload: Option<LeasePayload>,
+        ) -> Result<(), MostroError> {
             let msg = Message::new_order(
                 id,
-                Some(7),
+                request_id,
                 None,
                 action.clone(),
                 payload.map(Payload::Lease),
             );
             assert!(msg.verify(), "the test sends only well-formed messages");
-            let event = UnwrappedMessage {
-                message: msg.clone(),
-                signature: None,
-                sender: self.trade.public_key(),
-                identity: self.identity.public_key(),
-                created_at: Timestamp::now(),
-            };
+            let event = self.unwrapped(msg.clone());
             if action == Action::Cancel {
                 assert!(names_a_lease(ctx, &msg).await);
                 return lease_cancel_action(ctx, msg, &event).await;
             }
             lease_action(ctx, &action, msg, &event).await
+        }
+
+        /// `msg` as the instance has it once unwrapped: from this party's trade key, under its
+        /// identity.
+        fn unwrapped(&self, msg: Message) -> UnwrappedMessage {
+            UnwrappedMessage {
+                message: msg,
+                signature: None,
+                sender: self.trade.public_key(),
+                identity: self.identity.public_key(),
+                created_at: Timestamp::now(),
+            }
         }
 
         /// The messages queued for this party's trade key, oldest first.
@@ -1454,9 +1541,24 @@ mod tests {
         offer_by_id(ctx.pool(), id).await.unwrap().unwrap().status
     }
 
+    /// How many offers this instance stored for `seller`, in any status.
+    async fn offers_of(ctx: &AppContext, seller: &Party) -> i64 {
+        sqlx::query("SELECT COUNT(*) AS n FROM lease_offers WHERE seller_identity = ?")
+            .bind(seller.identity.public_key().to_hex())
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap()
+            .try_get("n")
+            .unwrap()
+    }
+
     /// The seller's offer is stored; returns its order id.
     async fn offered(ctx: &AppContext, seller: &Party) -> (Uuid, LeaseOffer) {
-        let offer = seller.offer();
+        offered_as(ctx, seller, seller.offer()).await
+    }
+
+    /// `offer` from `seller` is stored; returns its order id.
+    async fn offered_as(ctx: &AppContext, seller: &Party, offer: LeaseOffer) -> (Uuid, LeaseOffer) {
         seller
             .send(
                 ctx,
@@ -1895,8 +1997,12 @@ mod tests {
     async fn one_identity_can_only_hold_so_many_open_offers() {
         let ctx = ctx().await;
         let seller = Party::new();
-        for _ in 0..MAX_OPEN_OFFERS_PER_SELLER {
-            offered(&ctx, &seller).await;
+        for n in 0..MAX_OPEN_OFFERS_PER_SELLER {
+            let offer = LeaseOffer {
+                fee_ppm: 2_500 + n as u32,
+                ..seller.offer()
+            };
+            offered_as(&ctx, &seller, offer).await;
         }
         let one_more = seller
             .send(
@@ -1907,6 +2013,158 @@ mod tests {
             )
             .await;
         assert_eq!(refused(one_more), CantDoReason::TooManyRequests);
+    }
+
+    /// An offer sent again under its request id, from the same trade key, gets its first order
+    /// back while that order stands: the answer was lost, or the instance was down when the offer
+    /// came (bipnip #83). Nothing new is stored and no limit counts it. The seller then follows
+    /// that order, taken or not. Another offer is another order, as before.
+    #[tokio::test]
+    async fn an_offer_sent_again_gets_its_first_order_back() {
+        let ctx = ctx().await;
+        let seller = Party::new();
+        let (id, offer) = offered(&ctx, &seller).await;
+        let again = || {
+            seller.send(
+                &ctx,
+                None,
+                Action::LeaseOffer,
+                Some(LeasePayload::Offer(offer.clone())),
+            )
+        };
+        again().await.unwrap();
+        let echo = seller.inbox().await.pop().unwrap();
+        assert_eq!(
+            (echo.action, echo.id, echo.request_id),
+            (Action::LeaseOffer, Some(id), Some(7))
+        );
+        assert_eq!(offers_of(&ctx, &seller).await, 1);
+
+        let buyer = Party::new();
+        let contract = buyer.contract(&offer, 2_000_000);
+        buyer
+            .send(
+                &ctx,
+                Some(id),
+                Action::TakeLease,
+                Some(LeasePayload::Take(buyer.take(&contract))),
+            )
+            .await
+            .unwrap();
+        again().await.unwrap();
+        let echo = seller.inbox().await.pop().unwrap();
+        assert_eq!((echo.action, echo.id), (Action::LeaseOffer, Some(id)));
+        assert_eq!(status(&ctx, id).await, TAKEN);
+
+        let other = LeaseOffer {
+            fee_ppm: 3_000,
+            ..offer.clone()
+        };
+        let (other_id, _) = offered_as(&ctx, &seller, other).await;
+        assert_ne!(other_id, id);
+        assert_eq!(offers_of(&ctx, &seller).await, 2);
+    }
+
+    /// An offer sent again after its order ended is refused, which ends the seller's run; it is
+    /// not stored again either.
+    #[tokio::test]
+    async fn an_offer_sent_again_after_its_order_ended_is_refused() {
+        let ctx = ctx().await;
+        let seller = Party::new();
+        let (id, offer) = offered(&ctx, &seller).await;
+        seller
+            .send(&ctx, Some(id), Action::Cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(status(&ctx, id).await, CANCELED);
+        let again = seller
+            .send(
+                &ctx,
+                None,
+                Action::LeaseOffer,
+                Some(LeasePayload::Offer(offer)),
+            )
+            .await;
+        assert_eq!(refused(again), CantDoReason::NotAllowedByStatus);
+        assert_eq!(offers_of(&ctx, &seller).await, 1);
+    }
+
+    /// Every `u64` request id matches its repeat, those above `i64::MAX` included.
+    #[tokio::test]
+    async fn an_offer_sent_again_under_any_request_id_gets_its_first_order_back() {
+        let ctx = ctx().await;
+        let seller = Party::new();
+        let offer = seller.offer();
+        let send = || {
+            seller.send_as(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::LeaseOffer,
+                Some(LeasePayload::Offer(offer.clone())),
+            )
+        };
+        send().await.unwrap();
+        let first = seller.inbox().await.pop().unwrap();
+        send().await.unwrap();
+        let again = seller.inbox().await.pop().unwrap();
+        assert_eq!(again.request_id, Some(u64::MAX));
+        assert_eq!(again.id, first.id);
+        assert_eq!(offers_of(&ctx, &seller).await, 1);
+    }
+
+    /// Past the offer's own expiry, a repeat still finds an order that was taken in time; one
+    /// nobody took is over, and its repeat is refused. Both offers live a day, and the repeats
+    /// are looked up at explicit times around that expiry.
+    #[tokio::test]
+    async fn an_offer_sent_again_past_its_expiry_finds_a_taken_order_only() {
+        let ctx = ctx().await;
+        let (taken_seller, idle_seller, buyer) = (Party::new(), Party::new(), Party::new());
+        let (taken_id, taken_offer) = offered(&ctx, &taken_seller).await;
+        let (idle_id, idle_offer) = offered(&ctx, &idle_seller).await;
+        let contract = buyer.contract(&taken_offer, 2_000_000);
+        buyer
+            .send(
+                &ctx,
+                Some(taken_id),
+                Action::TakeLease,
+                Some(LeasePayload::Take(buyer.take(&contract))),
+            )
+            .await
+            .unwrap();
+        let repeat = |seller: &Party, offer: &LeaseOffer| {
+            seller.unwrapped(Message::new_order(
+                None,
+                Some(7),
+                None,
+                Action::LeaseOffer,
+                Some(Payload::Lease(LeasePayload::Offer(offer.clone()))),
+            ))
+        };
+        let taken_event = repeat(&taken_seller, &taken_offer);
+        let idle_event = repeat(&idle_seller, &idle_offer);
+        let lookup = |offer: &LeaseOffer, event: &UnwrappedMessage, at: u64| {
+            let (offer, event) = (offer.clone(), event.clone());
+            let pool = ctx.pool();
+            async move { first_order_of_repeat(pool, &offer, Some(7), &event, at).await }
+        };
+
+        let past = taken_offer.expires_at + 1;
+        assert_eq!(
+            lookup(&taken_offer, &taken_event, past).await.unwrap(),
+            Some(taken_id)
+        );
+        let before = idle_offer.expires_at - 1;
+        assert_eq!(
+            lookup(&idle_offer, &idle_event, before).await.unwrap(),
+            Some(idle_id)
+        );
+        let past = idle_offer.expires_at;
+        assert_eq!(
+            refused(lookup(&idle_offer, &idle_event, past).await.map(|_| ())),
+            CantDoReason::NotAllowedByStatus
+        );
+        assert_eq!(offers_of(&ctx, &idle_seller).await, 1);
     }
 
     #[tokio::test]
