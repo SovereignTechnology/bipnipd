@@ -43,6 +43,7 @@
 //! slots are taken; it names no member. Publishing follows the same rules as for leases.
 
 use crate::app::context::AppContext;
+use crate::app::lease::stored_request_id;
 use crate::app::liquidity_bond::{self, BOND_PAY_WINDOW_SECS, RING};
 use crate::app::liquidity_outcome;
 use crate::app::liquidity_vet::{self, Candidate};
@@ -276,17 +277,65 @@ pub async fn ring_action(
     }
 }
 
+/// The ring of an offer sent again: the same offer, byte for byte as stored, from the same
+/// creator identity (proven by the transport) and trade key, under the same request id. Its
+/// answer was lost, or this instance was down when it came and never read it (bipnip #108).
+/// `Some` while that ring stands: filling, or past its roster. Refused with `NotAllowedByStatus`
+/// once it is over before it filled (canceled, or not filled before its expiry), which ends the
+/// creator's run. `None` for anything else: a new offer.
+async fn first_ring_of_repeat(
+    pool: &SqlitePool,
+    offer: &RingOffer,
+    request_id: Option<u64>,
+    event: &UnwrappedMessage,
+    now: u64,
+) -> Result<Option<Uuid>, MostroError> {
+    let Some(request_id) = request_id else {
+        return Ok(None);
+    };
+    let json = serde_json::to_string(offer)
+        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+    // The creator's trade key is its seat's: the offer and that seat are stored together.
+    let Some(row) = sqlx::query(
+        "SELECT o.id, o.status, o.expires_at FROM ring_offers o \
+         JOIN ring_members m ON m.ring_offer_id = o.id AND m.identity = o.creator_identity \
+         WHERE o.creator_identity = ? AND m.trade_pubkey = ? AND o.request_id = ? AND o.offer = ? \
+         ORDER BY o.created_at LIMIT 1",
+    )
+    .bind(event.identity.to_hex())
+    .bind(event.sender.to_hex())
+    .bind(stored_request_id(request_id))
+    .bind(&json)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+    let status: String = row.try_get("status").map_err(db_err)?;
+    let expires_at: i64 = row.try_get("expires_at").map_err(db_err)?;
+    let never_filled = status == PENDING && now as i64 >= expires_at;
+    if status == CANCELED || status == EXPIRED || never_filled {
+        return Err(refuse(CantDoReason::NotAllowedByStatus));
+    }
+    let id: String = row.try_get("id").map_err(db_err)?;
+    Uuid::parse_str(&id).map(Some).map_err(|_| {
+        MostroInternalErr(ServiceError::DbAccessError(
+            "a ring offer has a malformed id".into(),
+        ))
+    })
+}
+
 /// A creator proposes a ring and takes its first slot. Checked: the terms, the lifetime, and
-/// that the creator's node binds the identity key the transport proved.
+/// that the creator's node binds the identity key the transport proved. The same offer sent
+/// again under the same request id gets its first ring back instead, before any other check:
+/// see [`first_ring_of_repeat`] (bipnip #108).
 async fn ring_offer_action(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
-    if ctx.maintenance().is_enabled() {
-        return Err(refuse(CantDoReason::MaintenanceMode));
-    }
     let kind = msg.get_inner_message_kind();
     let RingPayload::Offer(offer) = ring_payload(&msg)? else {
         return Err(refuse(CantDoReason::InvalidPayload));
@@ -294,10 +343,25 @@ async fn ring_offer_action(
     if kind.id.is_some() {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
+    let now = now();
+    if let Some(first) = first_ring_of_repeat(pool, offer, kind.request_id, event, now).await? {
+        enqueue_order_msg(
+            kind.request_id,
+            Some(first),
+            Action::RingOffer,
+            Some(Payload::Ring(RingPayload::Offer(offer.clone()))),
+            event.sender,
+            None,
+        )
+        .await;
+        return Ok(());
+    }
+    if ctx.maintenance().is_enabled() {
+        return Err(refuse(CantDoReason::MaintenanceMode));
+    }
     offer
         .validate()
         .map_err(|_| refuse(CantDoReason::InvalidParameters))?;
-    let now = now();
     if offer.is_expired(now) || offer.expires_at > now.saturating_add(MAX_OFFER_LIFETIME_SECS) {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
@@ -349,8 +413,8 @@ async fn ring_offer_action(
     let mut tx = pool.begin().await.map_err(db_err)?;
     sqlx::query(
         "INSERT INTO ring_offers \
-         (id, creator_identity, network, offer, slots, taken, status, created_at, expires_at) \
-         VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)",
+         (id, creator_identity, network, offer, slots, taken, status, created_at, expires_at, \
+          request_id) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
     )
     .bind(id.to_string())
     .bind(&creator)
@@ -360,6 +424,7 @@ async fn ring_offer_action(
     .bind(PENDING)
     .bind(now as i64)
     .bind(offer.expires_at as i64)
+    .bind(kind.request_id.map(stored_request_id))
     .execute(&mut *tx)
     .await
     .map_err(db_err)?;
@@ -467,19 +532,50 @@ async fn fix_roster(
     })
 }
 
+/// True when `identity`, not the creator, holds a seat in ring `id` under trade key `trade`, with
+/// exactly `seat` as stored: a take sent again by the run it seated.
+async fn seated_by_this_take(
+    pool: &SqlitePool,
+    row: &Offer,
+    id: Uuid,
+    identity: &str,
+    trade: &PublicKey,
+    seat: &RingSeat,
+) -> Result<bool, MostroError> {
+    if identity == row.creator_identity {
+        return Ok(false);
+    }
+    let json = serde_json::to_string(seat)
+        .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+    let seated = sqlx::query(
+        "SELECT 1 FROM ring_members \
+         WHERE ring_offer_id = ? AND identity = ? AND trade_pubkey = ? AND seat = ?",
+    )
+    .bind(id.to_string())
+    .bind(identity)
+    .bind(trade.to_hex())
+    .bind(json)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(seated.is_some())
+}
+
 /// A node runner takes a slot. Checked: the ring has a free slot and has not expired; the seat's
 /// node binds the identity the transport proved, on the ring's network; neither that identity
 /// nor that node is in the ring already. With the last slot the roster is fixed and sent to
 /// every member.
+///
+/// The same take sent again by the member it seated, from the same trade key with the same
+/// seat, gets its answer again, before any other check, and changes nothing: its answer was
+/// lost, or this instance was down when the first copy came (bipnip #108). Refused with
+/// `NotAllowedByStatus` once the ring is over before it filled, which ends the member's run.
 async fn take_ring_slot_action(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
-    if ctx.maintenance().is_enabled() {
-        return Err(refuse(CantDoReason::MaintenanceMode));
-    }
     let id = order_id(&msg)?;
     let RingPayload::Take(seat) = ring_payload(&msg)? else {
         return Err(refuse(CantDoReason::InvalidPayload));
@@ -490,10 +586,29 @@ async fn take_ring_slot_action(
         .await?
         .ok_or(refuse(CantDoReason::NotFound))?;
     let now = now();
+    let taker = event.identity.to_hex();
+    if seated_by_this_take(pool, &row, id, &taker, &event.sender, seat).await? {
+        let never_filled = row.status == PENDING && row.offer.is_expired(now);
+        if row.status == CANCELED || row.status == EXPIRED || never_filled {
+            return Err(refuse(CantDoReason::NotAllowedByStatus));
+        }
+        enqueue_order_msg(
+            msg.get_inner_message_kind().request_id,
+            Some(id),
+            Action::TakeRingSlot,
+            Some(Payload::Ring(RingPayload::Take(seat.clone()))),
+            event.sender,
+            None,
+        )
+        .await;
+        return Ok(());
+    }
+    if ctx.maintenance().is_enabled() {
+        return Err(refuse(CantDoReason::MaintenanceMode));
+    }
     if row.status != PENDING || row.offer.is_expired(now) {
         return Err(refuse(CantDoReason::NotAllowedByStatus));
     }
-    let taker = event.identity.to_hex();
     seat.check_binding(row.offer.network, &taker, now)
         .map_err(|_| refuse(CantDoReason::NotAuthorized))?;
     // The member's node meets the ring's rules in this instance's graph and has not revoked its
@@ -1614,9 +1729,21 @@ mod tests {
             action: Action,
             payload: Option<RingPayload>,
         ) -> Result<(), MostroError> {
+            self.send_with(ctx, id, Some(7), action, payload).await
+        }
+
+        /// As [`Party::send`], under `request_id`.
+        async fn send_with(
+            &self,
+            ctx: &AppContext,
+            id: Option<Uuid>,
+            request_id: Option<u64>,
+            action: Action,
+            payload: Option<RingPayload>,
+        ) -> Result<(), MostroError> {
             let msg = Message::new_order(
                 id,
-                Some(7),
+                request_id,
                 None,
                 action.clone(),
                 payload.map(Payload::Ring),
@@ -2880,5 +3007,241 @@ mod tests {
             .await;
         assert_eq!(refused(claim), CantDoReason::IsNotYourOrder);
         assert!(closed_of(&parties[0]).await.slashed.is_empty());
+    }
+
+    /// The ids of the ring offers `creator` made, oldest first.
+    async fn rings_of(ctx: &AppContext, creator: &Party) -> Vec<String> {
+        sqlx::query("SELECT id FROM ring_offers WHERE creator_identity = ? ORDER BY created_at")
+            .bind(creator.identity.public_key().to_hex())
+            .fetch_all(ctx.pool())
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get("id"))
+            .collect()
+    }
+
+    /// The ring orders this party was echoed under `action`, with their request ids.
+    async fn echoes(party: &Party, action: Action) -> Vec<(Option<Uuid>, Option<u64>)> {
+        party
+            .inbox()
+            .await
+            .into_iter()
+            .filter(|kind| kind.action == action)
+            .map(|kind| (kind.id, kind.request_id))
+            .collect()
+    }
+
+    /// An offer that reached a relay while the instance was down is never read, and a creator
+    /// that heard no answer sends it again (bipnip #108). The same offer from the same identity
+    /// and trade key, under the same request id, gets back the ring its first copy made while
+    /// that ring stands; never a second ring. Anything else is a new offer.
+    #[tokio::test]
+    async fn a_ring_offer_sent_again_gets_its_first_order_back() {
+        let ctx = ctx().await;
+        let creator = Party::new();
+        let offer = RingPayload::Offer(creator.offer(3));
+        creator
+            .send_with(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::RingOffer,
+                Some(offer.clone()),
+            )
+            .await
+            .unwrap();
+        let first = rings_of(&ctx, &creator).await;
+        assert_eq!(first.len(), 1);
+        let id = Uuid::parse_str(&first[0]).unwrap();
+        creator
+            .send_with(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::RingOffer,
+                Some(offer.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rings_of(&ctx, &creator).await, first, "no second ring");
+        assert_eq!(taken(&ctx, id).await, 1);
+        assert_eq!(
+            echoes(&creator, Action::RingOffer).await,
+            vec![(Some(id), Some(u64::MAX)); 2]
+        );
+        // The offer sent again under the first copy's request id still gets it once slots are
+        // taken, and once the roster is fixed.
+        let (member, last) = (Party::new(), Party::new());
+        member.take(&ctx, id).await.unwrap();
+        last.take(&ctx, id).await.unwrap();
+        assert_eq!(status(&ctx, id).await, COMMITTING);
+        creator
+            .send_with(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::RingOffer,
+                Some(offer.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rings_of(&ctx, &creator).await, first);
+        assert_eq!(echoes(&creator, Action::RingOffer).await.len(), 3);
+        assert_eq!(creator.got(Action::RingRoster).await.len(), 1, "one roster");
+
+        // Under another request id, it is a new offer.
+        creator
+            .send_with(&ctx, None, Some(8), Action::RingOffer, Some(offer.clone()))
+            .await
+            .unwrap();
+        assert_eq!(rings_of(&ctx, &creator).await.len(), 2);
+        // So is the same request id from another trade key, or with another offer.
+        let other_trade = Party {
+            trade: Keys::generate(),
+            identity: creator.identity.clone(),
+            ..Party::new()
+        };
+        other_trade
+            .send_with(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::RingOffer,
+                Some(offer.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rings_of(&ctx, &creator).await.len(), 3);
+        creator
+            .send_with(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::RingOffer,
+                Some(RingPayload::Offer(creator.offer(2))),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rings_of(&ctx, &creator).await.len(), 4);
+    }
+
+    /// A ring offer sent again once its first ring is over is refused, which ends the creator's
+    /// run: the ring was canceled, or expired without filling.
+    #[tokio::test]
+    async fn a_ring_offer_sent_again_after_its_ring_ended_is_refused() {
+        let ctx = ctx().await;
+        let creator = Party::new();
+        let offer = RingPayload::Offer(creator.offer(2));
+        creator
+            .send(&ctx, None, Action::RingOffer, Some(offer.clone()))
+            .await
+            .unwrap();
+        let id = creator.inbox().await.pop().unwrap().id.unwrap();
+        creator
+            .send(&ctx, Some(id), Action::Cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(status(&ctx, id).await, CANCELED);
+        assert_eq!(
+            refused(
+                creator
+                    .send(&ctx, None, Action::RingOffer, Some(offer))
+                    .await
+            ),
+            CantDoReason::NotAllowedByStatus
+        );
+        assert_eq!(rings_of(&ctx, &creator).await.len(), 1);
+
+        // Never filled, and past its expiry: the instance expires it at its next pass.
+        let creator = Party::new();
+        let offer = RingPayload::Offer(creator.offer(2));
+        creator
+            .send(&ctx, None, Action::RingOffer, Some(offer.clone()))
+            .await
+            .unwrap();
+        let id = creator.inbox().await.pop().unwrap().id.unwrap();
+        sqlx::query("UPDATE ring_offers SET expires_at = ? WHERE id = ?")
+            .bind(now() as i64 - 1)
+            .bind(id.to_string())
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(
+                creator
+                    .send(&ctx, None, Action::RingOffer, Some(offer))
+                    .await
+            ),
+            CantDoReason::NotAllowedByStatus
+        );
+        assert_eq!(rings_of(&ctx, &creator).await.len(), 1);
+    }
+
+    /// A take that reached a relay while the instance was down is never read either, and a
+    /// member that heard no answer sends it again (bipnip #108). The same take from a member
+    /// already seated, with the same trade key and seat, gets its answer again: no slot is taken
+    /// twice, and the member is not refused, which would end its run while it holds a seat.
+    #[tokio::test]
+    async fn a_slot_take_sent_again_gets_its_answer_again() {
+        let ctx = ctx().await;
+        let (creator, member, last) = (Party::new(), Party::new(), Party::new());
+        let id = offered(&ctx, &creator, 3).await;
+        let seat = Some(RingPayload::Take(member.seat()));
+        member
+            .send(&ctx, Some(id), Action::TakeRingSlot, seat.clone())
+            .await
+            .unwrap();
+        member
+            .send_with(&ctx, Some(id), Some(9), Action::TakeRingSlot, seat.clone())
+            .await
+            .unwrap();
+        assert_eq!(taken(&ctx, id).await, 2, "one slot");
+        assert_eq!(
+            echoes(&member, Action::TakeRingSlot).await,
+            vec![(Some(id), Some(7)), (Some(id), Some(9))]
+        );
+        // The same member under another trade key is another run: refused as before.
+        let other_run = Party {
+            trade: Keys::generate(),
+            identity: member.identity.clone(),
+            node: member.node,
+            bond_sat: 0,
+        };
+        assert_eq!(
+            refused(other_run.take(&ctx, id).await),
+            CantDoReason::InvalidParameters
+        );
+        // Once the ring filled, the take sent again still gets its answer, and nothing else.
+        last.take(&ctx, id).await.unwrap();
+        assert_eq!(status(&ctx, id).await, COMMITTING);
+        member
+            .send(&ctx, Some(id), Action::TakeRingSlot, seat.clone())
+            .await
+            .unwrap();
+        assert_eq!(echoes(&member, Action::TakeRingSlot).await.len(), 3);
+        assert_eq!(member.got(Action::RingRoster).await.len(), 1, "one roster");
+        assert_eq!(status(&ctx, id).await, COMMITTING);
+
+        // A take sent again once the ring is over is refused, which ends the member's run.
+        let (creator, member) = (Party::new(), Party::new());
+        let id = offered(&ctx, &creator, 3).await;
+        let seat = Some(RingPayload::Take(member.seat()));
+        member
+            .send(&ctx, Some(id), Action::TakeRingSlot, seat.clone())
+            .await
+            .unwrap();
+        creator
+            .send(&ctx, Some(id), Action::Cancel, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            refused(
+                member
+                    .send(&ctx, Some(id), Action::TakeRingSlot, seat)
+                    .await
+            ),
+            CantDoReason::NotAllowedByStatus
+        );
     }
 }
