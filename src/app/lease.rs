@@ -252,7 +252,7 @@ pub async fn lease_action(
 
 /// A request id as SQLite keeps it: its 64 bits as a signed integer. Request ids are only ever
 /// compared for equality, so every `u64` is kept exactly.
-fn stored_request_id(request_id: u64) -> i64 {
+pub(crate) fn stored_request_id(request_id: u64) -> i64 {
     i64::from_ne_bytes(request_id.to_ne_bytes())
 }
 
