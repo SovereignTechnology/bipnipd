@@ -354,6 +354,10 @@ async fn ring_offer_action(
             None,
         )
         .await;
+        let row = offer_by_id(pool, first)
+            .await?
+            .ok_or_else(|| broken("a ring sent again has no row"))?;
+        roster_again(pool, &row, first, &event.identity.to_hex(), &event.sender).await?;
         return Ok(());
     }
     if ctx.maintenance().is_enabled() {
@@ -532,6 +536,58 @@ async fn fix_roster(
     })
 }
 
+/// Sends ring `id`'s roster again to `trade`, the trade key of `identity`, a member whose offer or
+/// take came again (bipnip #108). The roster first went out from memory: an instance that stopped
+/// before sending it lost it, and a member cannot sign the ring without it. Only while the ring
+/// collects commits, and only to a member that has not signed: one that signed had it. It is the
+/// roster the members were sent: the stored text, and the seats in the order it fixed.
+async fn roster_again(
+    pool: &SqlitePool,
+    row: &Offer,
+    id: Uuid,
+    identity: &str,
+    trade: &PublicKey,
+) -> Result<(), MostroError> {
+    if row.status != COMMITTING {
+        return Ok(());
+    }
+    let members = sqlx::query(
+        "SELECT identity, seat, commit_sig FROM ring_members WHERE ring_offer_id = ? \
+         ORDER BY position",
+    )
+    .bind(id.to_string())
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    let mut seats = Vec::with_capacity(members.len());
+    for member in members {
+        let who: String = member.try_get("identity").map_err(db_err)?;
+        let signed: Option<String> = member.try_get("commit_sig").map_err(db_err)?;
+        if who == identity && signed.is_some() {
+            return Ok(());
+        }
+        let seat: String = member.try_get("seat").map_err(db_err)?;
+        let seat: RingSeat = serde_json::from_str(&seat)
+            .map_err(|_| MostroInternalErr(ServiceError::MessageSerializationError))?;
+        seats.push(seat);
+    }
+    let roster = RingRoster {
+        ring: row
+            .ring
+            .clone()
+            .ok_or_else(|| broken("a ring past its slots has no roster"))?,
+        seats,
+    };
+    tell(
+        &trade.to_hex(),
+        None,
+        id,
+        Action::RingRoster,
+        Some(RingPayload::Roster(roster)),
+    )
+    .await
+}
+
 /// True when `identity`, not the creator, holds a seat in ring `id` under trade key `trade`, with
 /// exactly `seat` as stored: a take sent again by the run it seated.
 async fn seated_by_this_take(
@@ -601,6 +657,7 @@ async fn take_ring_slot_action(
             None,
         )
         .await;
+        roster_again(pool, &row, id, &taker, &event.sender).await?;
         return Ok(());
     }
     if ctx.maintenance().is_enabled() {
@@ -3088,7 +3145,32 @@ mod tests {
             .unwrap();
         assert_eq!(rings_of(&ctx, &creator).await, first);
         assert_eq!(echoes(&creator, Action::RingOffer).await.len(), 3);
-        assert_eq!(creator.got(Action::RingRoster).await.len(), 1, "one roster");
+        // With the roster again, as a take sent again gets it: the creator has not signed.
+        let rosters = creator.got(Action::RingRoster).await;
+        assert_eq!(rosters.len(), 2, "the roster again");
+        assert_eq!(rosters[1], rosters[0], "the same roster");
+        // Once the creator signed, the offer sent again gets its order back only.
+        let RingPayload::Roster(roster) = &rosters[0] else {
+            panic!("not a roster");
+        };
+        let (ring, _) = roster.check(now()).unwrap();
+        commit(&ctx, id, &creator, &ring).await.unwrap();
+        creator
+            .send_with(
+                &ctx,
+                None,
+                Some(u64::MAX),
+                Action::RingOffer,
+                Some(offer.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(echoes(&creator, Action::RingOffer).await.len(), 4);
+        assert_eq!(
+            creator.got(Action::RingRoster).await.len(),
+            2,
+            "no third roster"
+        );
 
         // Under another request id, it is a new offer.
         creator
@@ -3212,7 +3294,8 @@ mod tests {
             refused(other_run.take(&ctx, id).await),
             CantDoReason::InvalidParameters
         );
-        // Once the ring filled, the take sent again still gets its answer, and nothing else.
+        // Once the ring filled, the take sent again still gets its answer, and the roster again:
+        // the first went out from memory, lost if the instance stopped before it was sent.
         last.take(&ctx, id).await.unwrap();
         assert_eq!(status(&ctx, id).await, COMMITTING);
         member
@@ -3220,7 +3303,27 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(echoes(&member, Action::TakeRingSlot).await.len(), 3);
-        assert_eq!(member.got(Action::RingRoster).await.len(), 1, "one roster");
+        let rosters = member.got(Action::RingRoster).await;
+        assert_eq!(rosters.len(), 2, "the roster again");
+        assert_eq!(rosters[1], rosters[0], "the same roster");
+        assert_eq!(taken(&ctx, id).await, 3);
+        assert_eq!(status(&ctx, id).await, COMMITTING);
+        // A member that signed has the roster: its take sent again gets the answer only.
+        let RingPayload::Roster(roster) = &rosters[0] else {
+            panic!("not a roster");
+        };
+        let (ring, _) = roster.check(now()).unwrap();
+        commit(&ctx, id, &member, &ring).await.unwrap();
+        member
+            .send(&ctx, Some(id), Action::TakeRingSlot, seat.clone())
+            .await
+            .unwrap();
+        assert_eq!(echoes(&member, Action::TakeRingSlot).await.len(), 4);
+        assert_eq!(
+            member.got(Action::RingRoster).await.len(),
+            2,
+            "no third roster"
+        );
         assert_eq!(status(&ctx, id).await, COMMITTING);
 
         // A take sent again once the ring is over is refused, which ends the member's run.
