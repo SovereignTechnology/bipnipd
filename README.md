@@ -4,7 +4,9 @@
 > Upstream: [MostroP2P/mostro](https://github.com/MostroP2P/mostro), forked at v0.20.2 and tracked release by
 > release. License unchanged: GPL-3.0-or-later. Fork status: M0 (nothing here is ready for real funds).
 > Unlike upstream, the daemon's own key is not a solver over Nostr: work disputes with a solver key added by
-> `admin-add-solver` (upstream #1102). The admin RPC is unchanged.
+> `admin-add-solver` (upstream #1102). Unlike upstream, the admin RPC refuses to start without `[rpc].auth_token`,
+> and every RPC needs loopback and the token (docs/RPC.md).
+> Upstream status: see [bipnip/docs/upstream-watch.md](https://github.com/SovereignTechnology/bipnip/blob/main/docs/upstream-watch.md).
 
 # Mostro 🧌
 
@@ -676,7 +678,7 @@ bitcoin_price_api_url = "https://api.yadio.io"
 enabled = false              # Set to true to enable gRPC admin interface
 listen_address = "127.0.0.1"
 port = 50051
-# auth_token = "a-long-random-string"   # optional bearer token for mutating RPCs
+# auth_token = "<openssl rand -hex 32>"   # required when enabled = true: at least 32 bytes, or the daemon refuses to start
 ```
 
 When enabled, exposes gRPC interface on `127.0.0.1:50051` for:

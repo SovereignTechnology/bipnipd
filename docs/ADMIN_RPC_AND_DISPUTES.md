@@ -42,7 +42,7 @@ sequenceDiagram
 ```
 
 ## Audit and Safety
-- Require admin authentication/authorization at message level.
+- Admin authentication/authorization is enforced at the RPC layer as of 2026-12-08: `[rpc].enabled = true` requires `[rpc].auth_token` of at least 32 bytes (the daemon refuses to start without one), every RPC requires loopback + the bearer token. Nostr-level admin commands are authenticated by sender key as before.
 - Enforce solver permission levels in the daemon: `read` solvers can assist but cannot execute `admin-settle` or `admin-cancel`.
 - Record solver, timestamps, and decisions in DB for traceability.
 - Avoid leaking sensitive data in logs; scrub invoices and keys.

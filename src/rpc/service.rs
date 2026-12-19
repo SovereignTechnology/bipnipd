@@ -80,34 +80,58 @@ impl AdminServiceImpl {
         .with_lnd_sync(self.lnd_sync.clone())
     }
 
-    /// Application-layer check for the mutating RPCs. A no-op unless
-    /// `[rpc].auth_token` is configured; then the request must carry
-    /// `authorization: Bearer <token>` and it is compared in constant time.
+    /// Gate for every RPC. When `[rpc].auth_token` is configured the request
+    /// must carry `authorization: Bearer <token>`, compared in constant time.
+    /// When it is not configured (the daemon refuses to start in that case;
+    /// only embedded/test callers get here) the caller must still be a
+    /// loopback peer: an unauthenticated off-host caller is never accepted.
     /// This is what protects the book when the port is reached through a
     /// forwarder (SSH tunnel, sidecar, reverse proxy) whose connection looks
     /// like a loopback peer.
     fn require_auth<T>(&self, request: &Request<T>, rpc: &str) -> Result<(), Status> {
-        let Some(expected) = &self.auth_token else {
-            return Ok(());
-        };
-        let presented = request
-            .metadata()
-            .get("authorization")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
-            .map(str::trim);
-        match presented {
-            Some(token)
-                if constant_time_eq(token.as_bytes(), expected.expose_secret().as_bytes()) =>
-            {
-                Ok(())
+        match &self.auth_token {
+            Some(expected) => {
+                let presented = request
+                    .metadata()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.strip_prefix("Bearer "))
+                    .map(str::trim);
+                match presented {
+                    Some(token)
+                        if constant_time_eq(
+                            token.as_bytes(),
+                            expected.expose_secret().as_bytes(),
+                        ) =>
+                    {
+                        Ok(())
+                    }
+                    _ => {
+                        warn!("{rpc} refused: missing or invalid bearer token");
+                        Err(Status::permission_denied(
+                            "missing or invalid authorization bearer token",
+                        ))
+                    }
+                }
             }
-            _ => {
-                warn!("{rpc} refused: missing or invalid bearer token");
-                Err(Status::permission_denied(
-                    "missing or invalid authorization bearer token",
-                ))
-            }
+            None => match request.remote_addr() {
+                Some(addr) if addr.ip().is_loopback() => Ok(()),
+                Some(addr) => {
+                    warn!(
+                        "{rpc} refused for non-loopback peer {}: no auth token configured",
+                        addr.ip()
+                    );
+                    Err(Status::permission_denied(
+                        "no auth token configured; the RPC is only accepted from loopback peers",
+                    ))
+                }
+                None => {
+                    warn!("{rpc} refused: missing peer address and no auth token configured");
+                    Err(Status::permission_denied(
+                        "no auth token configured and peer address unknown",
+                    ))
+                }
+            },
         }
     }
 
@@ -374,6 +398,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<CancelOrderRequest>,
     ) -> Result<Response<CancelOrderResponse>, Status> {
         self.require_auth(&request, "CancelOrder")?;
+        Self::require_loopback(&request, "CancelOrder")?;
         let req = request.into_inner();
         info!("Received cancel order request for order: {}", req.order_id);
 
@@ -407,6 +432,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<SettleOrderRequest>,
     ) -> Result<Response<SettleOrderResponse>, Status> {
         self.require_auth(&request, "SettleOrder")?;
+        Self::require_loopback(&request, "SettleOrder")?;
         let req = request.into_inner();
         info!("Received settle order request for order: {}", req.order_id);
 
@@ -430,6 +456,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<AddSolverRequest>,
     ) -> Result<Response<AddSolverResponse>, Status> {
         self.require_auth(&request, "AddSolver")?;
+        Self::require_loopback(&request, "AddSolver")?;
         let req = request.into_inner();
         info!(
             "Received add solver request for pubkey: {}",
@@ -459,6 +486,7 @@ impl AdminService for AdminServiceImpl {
         request: Request<TakeDisputeRequest>,
     ) -> Result<Response<TakeDisputeResponse>, Status> {
         self.require_auth(&request, "TakeDispute")?;
+        Self::require_loopback(&request, "TakeDispute")?;
         let req = request.into_inner();
         info!(
             "Received take dispute request for dispute: {}",
@@ -485,8 +513,10 @@ impl AdminService for AdminServiceImpl {
 
     async fn get_version(
         &self,
-        _request: Request<crate::rpc::admin::GetVersionRequest>,
+        request: Request<crate::rpc::admin::GetVersionRequest>,
     ) -> Result<Response<crate::rpc::admin::GetVersionResponse>, Status> {
+        Self::require_loopback(&request, "GetVersion")?;
+        self.require_auth(&request, "GetVersion")?;
         let version = env!("CARGO_PKG_VERSION").to_string();
         Ok(Response::new(crate::rpc::admin::GetVersionResponse {
             version,
@@ -672,6 +702,8 @@ impl AdminService for AdminServiceImpl {
         &self,
         request: Request<GetMaintenanceStatusRequest>,
     ) -> Result<Response<GetMaintenanceStatusResponse>, Status> {
+        Self::require_loopback(&request, "GetMaintenanceStatus")?;
+        self.require_auth(&request, "GetMaintenanceStatus")?;
         let req = request.into_inner();
         info!(
             "Received GetMaintenanceStatus request, request_id: {:?}",
@@ -716,6 +748,8 @@ impl AdminService for AdminServiceImpl {
         &self,
         request: Request<ValidateDbPasswordRequest>,
     ) -> Result<Response<ValidateDbPasswordResponse>, Status> {
+        let _ = Self::require_loopback(&request, "ValidateDbPassword")?;
+        self.require_auth(&request, "ValidateDbPassword")?;
         // Extract client address for rate limiting
         let remote_addr = request
             .remote_addr()
@@ -937,9 +971,10 @@ mod tests {
         );
 
         let status = service
-            .get_maintenance_status(Request::new(GetMaintenanceStatusRequest {
-                request_id: None,
-            }))
+            .get_maintenance_status(request_with_addr(
+                GetMaintenanceStatusRequest { request_id: None },
+                1,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -962,9 +997,10 @@ mod tests {
         assert!(resp.success);
         assert!(!service.maintenance.is_enabled());
         let status = service
-            .get_maintenance_status(Request::new(GetMaintenanceStatusRequest {
-                request_id: None,
-            }))
+            .get_maintenance_status(request_with_addr(
+                GetMaintenanceStatusRequest { request_id: None },
+                1,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1181,13 +1217,24 @@ mod tests {
                 .code(),
             deny
         );
-        // RevokeReputationImports also requires a loopback peer, so it gets
-        // its own test (revoke_reputation_imports_needs_loopback_and_the_token).
-        // Read-only calls stay open.
+        // GetMaintenanceStatus carries the same loopback + token gate: a
+        // loopback peer without the bearer is refused, with it, served.
+        assert_eq!(
+            service
+                .get_maintenance_status(request_with_addr(
+                    GetMaintenanceStatusRequest { request_id: None },
+                    1,
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            deny
+        );
         assert!(service
-            .get_maintenance_status(Request::new(GetMaintenanceStatusRequest {
-                request_id: None
-            }))
+            .get_maintenance_status(bearer(
+                request_with_addr(GetMaintenanceStatusRequest { request_id: None }, 1,),
+                "s3cret",
+            ))
             .await
             .is_ok());
     }
@@ -1619,9 +1666,10 @@ mod tests {
     async fn get_maintenance_status_reports_counters() {
         let service = offline_service().await;
         async fn status(s: &AdminServiceImpl) -> GetMaintenanceStatusResponse {
-            s.get_maintenance_status(Request::new(GetMaintenanceStatusRequest {
-                request_id: None,
-            }))
+            s.get_maintenance_status(request_with_addr(
+                GetMaintenanceStatusRequest { request_id: None },
+                1,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -1663,11 +1711,14 @@ mod tests {
     async fn cancel_order_with_invalid_uuid_reports_failure() {
         let service = offline_service().await;
         let response = service
-            .cancel_order(Request::new(CancelOrderRequest {
-                order_id: "not-a-uuid".to_string(),
-                request_id: Some("7".to_string()),
-                pretrade_only: None,
-            }))
+            .cancel_order(request_with_addr(
+                CancelOrderRequest {
+                    order_id: "not-a-uuid".to_string(),
+                    request_id: Some("7".to_string()),
+                    pretrade_only: None,
+                },
+                1,
+            ))
             .await
             .expect("RPC surface always answers with a response");
         let inner = response.into_inner();
@@ -1679,11 +1730,14 @@ mod tests {
     async fn cancel_order_with_unknown_order_reports_failure() {
         let service = offline_service().await;
         let response = service
-            .cancel_order(Request::new(CancelOrderRequest {
-                order_id: uuid::Uuid::new_v4().to_string(),
-                request_id: None,
-                pretrade_only: None,
-            }))
+            .cancel_order(request_with_addr(
+                CancelOrderRequest {
+                    order_id: uuid::Uuid::new_v4().to_string(),
+                    request_id: None,
+                    pretrade_only: None,
+                },
+                1,
+            ))
             .await
             .expect("RPC surface always answers with a response");
         // Either the Nostr client is uninitialized or the order lookup
@@ -1695,10 +1749,13 @@ mod tests {
     async fn settle_order_with_invalid_uuid_reports_failure() {
         let service = offline_service().await;
         let response = service
-            .settle_order(Request::new(SettleOrderRequest {
-                order_id: "definitely not a uuid".to_string(),
-                request_id: None,
-            }))
+            .settle_order(request_with_addr(
+                SettleOrderRequest {
+                    order_id: "definitely not a uuid".to_string(),
+                    request_id: None,
+                },
+                1,
+            ))
             .await
             .expect("RPC surface always answers with a response");
         assert!(!response.into_inner().success);
@@ -1708,10 +1765,13 @@ mod tests {
     async fn settle_order_with_unknown_order_reports_failure() {
         let service = offline_service().await;
         let response = service
-            .settle_order(Request::new(SettleOrderRequest {
-                order_id: uuid::Uuid::new_v4().to_string(),
-                request_id: Some("9".to_string()),
-            }))
+            .settle_order(request_with_addr(
+                SettleOrderRequest {
+                    order_id: uuid::Uuid::new_v4().to_string(),
+                    request_id: Some("9".to_string()),
+                },
+                1,
+            ))
             .await
             .expect("RPC surface always answers with a response");
         assert!(!response.into_inner().success);
@@ -1721,10 +1781,13 @@ mod tests {
     async fn take_dispute_with_invalid_uuid_reports_failure() {
         let service = offline_service().await;
         let response = service
-            .take_dispute(Request::new(TakeDisputeRequest {
-                dispute_id: "nope".to_string(),
-                request_id: None,
-            }))
+            .take_dispute(request_with_addr(
+                TakeDisputeRequest {
+                    dispute_id: "nope".to_string(),
+                    request_id: None,
+                },
+                1,
+            ))
             .await
             .expect("RPC surface always answers with a response");
         assert!(!response.into_inner().success);
@@ -1734,10 +1797,13 @@ mod tests {
     async fn take_dispute_with_unknown_dispute_reports_failure() {
         let service = offline_service().await;
         let response = service
-            .take_dispute(Request::new(TakeDisputeRequest {
-                dispute_id: uuid::Uuid::new_v4().to_string(),
-                request_id: Some("11".to_string()),
-            }))
+            .take_dispute(request_with_addr(
+                TakeDisputeRequest {
+                    dispute_id: uuid::Uuid::new_v4().to_string(),
+                    request_id: Some("11".to_string()),
+                },
+                1,
+            ))
             .await
             .expect("RPC surface always answers with a response");
         assert!(!response.into_inner().success);
@@ -1749,10 +1815,13 @@ mod tests {
         // Depending on global Nostr-client state the action may succeed or
         // fail; the RPC surface must answer with a response either way.
         let response = service
-            .add_solver(Request::new(AddSolverRequest {
-                solver_pubkey: Keys::generate().public_key().to_hex(),
-                request_id: Some("13".to_string()),
-            }))
+            .add_solver(request_with_addr(
+                AddSolverRequest {
+                    solver_pubkey: Keys::generate().public_key().to_hex(),
+                    request_id: Some("13".to_string()),
+                },
+                1,
+            ))
             .await;
         assert!(response.is_ok());
     }
@@ -1761,10 +1830,103 @@ mod tests {
     async fn get_version_returns_crate_version() {
         let service = offline_service().await;
         let response = service
-            .get_version(Request::new(GetVersionRequest {}))
+            .get_version(request_with_addr(GetVersionRequest {}, 1))
             .await
-            .expect("get_version never fails");
+            .expect("get_version from loopback succeeds");
         assert_eq!(response.into_inner().version, env!("CARGO_PKG_VERSION"));
+    }
+
+    #[tokio::test]
+    async fn mutating_rpcs_refuse_non_loopback_peer_even_with_a_token() {
+        let service = with_token(offline_service().await, "s3cret");
+        let non_loopback = request_with_ip(
+            CancelOrderRequest {
+                order_id: uuid::Uuid::new_v4().to_string(),
+                request_id: None,
+                pretrade_only: None,
+            },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service.cancel_order(non_loopback).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let non_loopback = request_with_ip(
+            SettleOrderRequest {
+                order_id: uuid::Uuid::new_v4().to_string(),
+                request_id: None,
+            },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service.settle_order(non_loopback).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let non_loopback = request_with_ip(
+            AddSolverRequest {
+                solver_pubkey: "ab".repeat(32),
+                request_id: None,
+            },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service.add_solver(non_loopback).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let non_loopback = request_with_ip(
+            TakeDisputeRequest {
+                dispute_id: uuid::Uuid::new_v4().to_string(),
+                request_id: None,
+            },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service.take_dispute(non_loopback).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn mutating_rpcs_refuse_non_loopback_peer_without_a_token() {
+        let service = offline_service().await;
+        let non_loopback = request_with_ip(
+            CancelOrderRequest {
+                order_id: uuid::Uuid::new_v4().to_string(),
+                request_id: None,
+                pretrade_only: None,
+            },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service.cancel_order(non_loopback).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+    }
+
+    #[tokio::test]
+    async fn informational_rpcs_refuse_non_loopback_peers() {
+        let service = offline_service().await;
+        let non_loopback = request_with_ip(
+            GetMaintenanceStatusRequest { request_id: None },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service
+            .get_maintenance_status(non_loopback)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let non_loopback = request_with_ip(
+            GetVersionRequest {},
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service.get_version(non_loopback).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let non_loopback = request_with_ip(
+            ValidateDbPasswordRequest {
+                password: "hunter2".to_string(),
+            },
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)),
+        );
+        let err = service
+            .validate_db_password(non_loopback)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 
     #[tokio::test]
@@ -1846,11 +2008,14 @@ mod tests {
         let service = offline_service().await;
         let id = insert_escrowed_order(service.pool.as_ref(), "dispute").await;
         let response = service
-            .cancel_order(Request::new(CancelOrderRequest {
-                order_id: id.to_string(),
-                request_id: None,
-                pretrade_only: Some(true),
-            }))
+            .cancel_order(request_with_addr(
+                CancelOrderRequest {
+                    order_id: id.to_string(),
+                    request_id: None,
+                    pretrade_only: Some(true),
+                },
+                1,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1880,11 +2045,14 @@ mod tests {
             let service = &service;
             async move {
                 service
-                    .cancel_order(Request::new(CancelOrderRequest {
-                        order_id: id.to_string(),
-                        request_id: None,
-                        pretrade_only: Some(true),
-                    }))
+                    .cancel_order(request_with_addr(
+                        CancelOrderRequest {
+                            order_id: id.to_string(),
+                            request_id: None,
+                            pretrade_only: Some(true),
+                        },
+                        1,
+                    ))
                     .await
                     .unwrap()
                     .into_inner()
@@ -1907,11 +2075,14 @@ mod tests {
         let service = offline_service().await;
         let id = insert_escrowed_order(service.pool.as_ref(), "pending").await;
         let response = service
-            .cancel_order(Request::new(CancelOrderRequest {
-                order_id: id.to_string(),
-                request_id: None,
-                pretrade_only: Some(true),
-            }))
+            .cancel_order(request_with_addr(
+                CancelOrderRequest {
+                    order_id: id.to_string(),
+                    request_id: None,
+                    pretrade_only: Some(true),
+                },
+                1,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1923,11 +2094,14 @@ mod tests {
     async fn cancel_order_pretrade_only_reports_unknown_order() {
         let service = offline_service().await;
         let response = service
-            .cancel_order(Request::new(CancelOrderRequest {
-                order_id: uuid::Uuid::new_v4().to_string(),
-                request_id: None,
-                pretrade_only: Some(true),
-            }))
+            .cancel_order(request_with_addr(
+                CancelOrderRequest {
+                    order_id: uuid::Uuid::new_v4().to_string(),
+                    request_id: None,
+                    pretrade_only: Some(true),
+                },
+                1,
+            ))
             .await
             .unwrap()
             .into_inner();

@@ -351,6 +351,7 @@ mod tests {
         order.payment_attempts = 2;
         order.buyer_invoice = Some("lnbc-current".to_string());
         let order = order.create(&pool).await.unwrap();
+        crate::db::test_mark_hold_settled(&pool, order.id).await;
 
         // A payout is already in flight for this order.
         crate::db::claim_order_payout(&pool, order.id, &"a".repeat(64))

@@ -148,7 +148,7 @@ Retrieve the Mostro daemon version.
 
 Enable or disable maintenance ("drain") mode. While enabled the daemon answers `new-order`, `take-buy` and `take-sell` with `cant-do` reason `maintenance_mode` and persists nothing for them; every action on an existing order, every admin action and every scheduler job keeps working so open escrow can finish on the current Lightning node. The flag is stored in the `daemon_state` table and survives restarts. See `docs/MAINTENANCE_MODE_LN_MIGRATION.md`.
 
-**Loopback only.** This mutating call is refused with `PERMISSION_DENIED` unless the peer address is a loopback address (`127.0.0.0/8` or `::1`). Requests without peer information are refused with `INTERNAL`. A forwarder (SSH tunnel, sidecar, reverse proxy) shows up as a loopback peer, so if the port is reachable through one, configure `[rpc].auth_token` (see [Authentication](#authentication)).
+**Loopback only.** This mutating call is refused with `PERMISSION_DENIED` unless the peer address is a loopback address (`127.0.0.0/8` or `::1`). Requests without peer information are refused with `INTERNAL`. A forwarder (SSH tunnel, sidecar, reverse proxy) shows up as a loopback peer; the bearer token (see [Authentication](#authentication)) is what still stands between it and this call.
 
 **Request:**
 
@@ -197,7 +197,7 @@ The affected maker's orders in `pending` or `waiting-taker-bond` are queued for 
 
 The selection is by key and by **this node's import time**, never by the attestation's `created_at`, which whoever holds the key chooses: an attestation backdated to before the cutoff but imported after it is still revoked.
 
-**Loopback only**, like `SetMaintenanceMode`. When `[rpc].auth_token` is configured, the bearer token is required as well; without it, only the loopback restriction applies.
+**Loopback only**, like `SetMaintenanceMode`, and the bearer token is required as well.
 
 **Request:**
 
@@ -256,13 +256,15 @@ With [`grpcurl`](https://github.com/fullstorydev/grpcurl):
 
 ```bash
 grpcurl -plaintext -import-path proto -proto admin.proto \
+  -H 'authorization: Bearer <token>' \
   -d '{"enabled": true, "reason": "LN node migration"}' \
   127.0.0.1:50051 mostro.admin.v1.AdminService/SetMaintenanceMode
 
 grpcurl -plaintext -import-path proto -proto admin.proto \
+  -H 'authorization: Bearer <token>' \
   127.0.0.1:50051 mostro.admin.v1.AdminService/GetMaintenanceStatus
 
-# Operator cancel of a pending order (add -H only when auth_token is set)
+# Operator cancel of a pending order (the bearer token is always required)
 grpcurl -plaintext -import-path proto -proto admin.proto \
   -H 'authorization: Bearer <token>' \
   -d '{"order_id": "<uuid>"}' \
@@ -309,14 +311,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Authentication
 
-Optional. Set a shared secret in `settings.toml`:
+**Required.** The daemon refuses to start with `[rpc].enabled = true` and no `[rpc].auth_token` (see `startup_refusal`); a blank token counts as none, and a token shorter than 32 bytes (after trimming) is refused too. Generate one with `openssl rand -hex 32`. When the token is set, every RPC — mutating and read-only alike — must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time.
+
+Every RPC also refuses non-loopback peers: the RPC is a loopback-only admin surface. A forwarder (SSH tunnel, sidecar, reverse proxy) shows up as a loopback peer, so the token is what authenticates the operator behind it. Missing peer information is refused.
 
 ```toml
 [rpc]
-auth_token = "a-long-random-string"
+auth_token = "<output of: openssl rand -hex 32>"
 ```
-
-When set, every mutating RPC (`CancelOrder`, `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`, `RevokeReputationImports`, `RebindReputationExport`) must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time. Read-only calls (`GetVersion`, `GetMaintenanceStatus`, `ValidateDbPassword`) are not affected. When unset, the historical bind-address-only model applies.
 
 ```bash
 grpcurl -plaintext -import-path proto -proto admin.proto \
@@ -327,10 +329,9 @@ grpcurl -plaintext -import-path proto -proto admin.proto \
 
 ## Security Considerations
 
-- The RPC server listens on localhost by default for security
-- Set `[rpc].auth_token` whenever the port is reachable through anything other than the local machine (tunnel, sidecar, non-loopback bind); the peer address alone is not authorization
-- `SetMaintenanceMode`, `RevokeReputationImports` and `RebindReputationExport` additionally refuse non-loopback peers
-- The RPC interface provides the same admin capabilities as Nostr-based commands
+- The RPC server listens on localhost by default and refuses to start without an auth token; both are hard requirements, not defaults to relax
+- `CancelOrder`, `SettleOrder`, `AddSolver`, `TakeDispute`, `SetMaintenanceMode`, `RevokeReputationImports`, `RebindReputationExport`, `GetVersion`, `GetMaintenanceStatus`, `ValidateDbPassword` all require loopback and a valid bearer token
+- The RPC interface provides the same admin capabilities as Nostr-based commands, so anyone holding the token controls the daemon's escrow-facing actions; protect it like a hot wallet key, rotate it on operator changes
 - Only enable the RPC server in trusted environments
 
 ## Debugging

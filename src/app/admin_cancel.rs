@@ -262,14 +262,32 @@ pub async fn admin_cancel_action(
     }
 
     // We publish a new replaceable kind nostr event with the status updated
-    // and update on local database the status and new event id
+    // and update on local database the status and new event id.
     let order_updated = update_order_event(my_keys, Status::CanceledByAdmin, &order)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    order_updated
-        .update(pool)
+    // Drop-when: MostroP2P/mostro#810 (upstream makes this write conditional)
+    // Compare-and-swap the row against the status we read it in, not a
+    // full-row write: a concurrent release/settle may have already moved
+    // the order (buyer paid, escrow settled) between the dispute check and
+    // here. `crud::update` would silently overwrite that transition and the
+    // escrow/bonds would be resolved against a stale snapshot.
+    let cas = sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
+        .bind(&order_updated.status)
+        .bind(&order_updated.event_id)
+        .bind(order.id)
+        .bind(Status::Dispute.to_string())
+        .execute(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if cas.rows_affected() == 0 {
+        warn!(
+            "Order {}: cancel lost the race to a concurrent transition; republishing the winning state and skipping bond resolution",
+            order.id
+        );
+        crate::util::republish_winning_state_after_cas_miss(pool, my_keys, order.id).await;
+        return Ok(());
+    }
     // We create a Message for cancel
     let message = Message::new_order(
         Some(order.id),

@@ -2129,7 +2129,22 @@ pub async fn settle_seller_hold_invoice(
     if let Some(stored) = order.preimage.as_ref() {
         // bipnip: sealed at rest (src/sealed.rs).
         let preimage = crate::sealed::open(&format!("orders/{}", order.id), stored)?;
-        escrow.settle_hold_invoice(&preimage).await?;
+        match escrow.settle_hold_invoice(&preimage).await {
+            Ok(_) => {}
+            Err(e) => match crate::lightning::classify_settle_error(&e) {
+                // A retried release/admin-settle after a crash between the LND
+                // call and the bookkeeping lands here: the invoice is already
+                // settled, so the caller may proceed with the state machine
+                // instead of wedging the order forever.
+                crate::lightning::SettleOutcome::AlreadySettled => {
+                    info!(
+                        "{action}: Order Id {}: hold invoice already settled; continuing",
+                        order.id
+                    );
+                }
+                crate::lightning::SettleOutcome::Transient => return Err(e),
+            },
+        }
         info!("{action}: Order Id {}: hold invoice settled", order.id);
     } else {
         return Err(MostroCantDo(CantDoReason::InvalidInvoice));

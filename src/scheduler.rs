@@ -418,9 +418,158 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                     }
                 }
             }
+
+            // Stranded escrow: the settle landed but the buyer payout was
+            // never claimed (process died between the two). Re-drive those
+            // too; the payout claim CAS makes a duplicate dispatch harmless.
+            // Grace window keeps us from racing a release in flight.
+            const STRANDED_GRACE_SECS: i64 = 120;
+            match crate::db::find_stranded_settled_unpaid(ctx.pool(), STRANDED_GRACE_SECS).await {
+                Ok(stranded) => {
+                    for order in stranded {
+                        if order.payment_attempts < retries_number {
+                            info!(
+                                "order {}: re-driving stranded buyer payout (settled, unpaid)",
+                                order.id
+                            );
+                            if let Err(e) = do_payment(&ctx, order.clone(), None).await {
+                                error!("{e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => error!("failed to query stranded settled orders: {e}"),
+            }
+
+            // Release claims with no settled marker (AUD-04): the fork claims
+            // before it settles, so these may hold an escrow that was never
+            // settled. Nothing pays out of them (the payout claim requires
+            // the marker); LND decides what happens to each.
+            resolve_unmarked_release_claims(&ctx).await;
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
         }
     });
+}
+
+/// How old a release claim with no settled marker must be before the
+/// scheduler looks its hold invoice up. The release's settle call has no
+/// deadline, so this cannot prove the release is gone; it keeps the lookup off
+/// the normal path, and [`crate::db::mark_release_settled`] takes a claim
+/// forward again if a settle lands after a hand-back.
+pub(crate) const UNMARKED_CLAIM_GRACE_SECS: i64 = 600;
+
+/// What to do with a release claim that has no settled marker, given the
+/// state of its hold invoice at LND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnmarkedClaimStep {
+    /// Settled: write the marker; the normal re-drive pays the buyer.
+    StampSettled,
+    /// Still held: the release never settled it. Hand the claim back.
+    HandBack,
+    /// Cancelled, missing or never paid: no escrow to pay from. Alert only.
+    Alert,
+}
+
+pub(crate) fn unmarked_claim_step(
+    state: Option<fedimint_tonic_lnd::lnrpc::invoice::InvoiceState>,
+) -> UnmarkedClaimStep {
+    use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
+    match state {
+        Some(InvoiceState::Settled) => UnmarkedClaimStep::StampSettled,
+        Some(InvoiceState::Accepted) => UnmarkedClaimStep::HandBack,
+        Some(InvoiceState::Canceled) | Some(InvoiceState::Open) | None => UnmarkedClaimStep::Alert,
+    }
+}
+
+async fn resolve_unmarked_release_claims(ctx: &AppContext) {
+    let claims = match crate::db::find_unmarked_release_claims(
+        ctx.pool(),
+        UNMARKED_CLAIM_GRACE_SECS,
+    )
+    .await
+    {
+        Ok(claims) => claims,
+        Err(e) => {
+            error!("failed to query unmarked release claims: {e}");
+            return;
+        }
+    };
+    if claims.is_empty() {
+        return;
+    }
+    let mut ln = match LndConnector::new().await {
+        Ok(ln) => ln,
+        Err(e) => {
+            warn!("unmarked release claims: LND not reachable, retrying next tick: {e}");
+            return;
+        }
+    };
+    for order in claims {
+        let Some(hash) = order.hash.as_deref() else {
+            error!(
+                "order {}: release claimed with no hold invoice hash and no settled marker; needs an operator",
+                order.id
+            );
+            continue;
+        };
+        let state = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ln.lookup_invoice_state(hash),
+        )
+        .await
+        {
+            Ok(Ok(state)) => state,
+            Ok(Err(e)) => {
+                warn!(
+                    "order {}: hold invoice lookup failed, retrying next tick: {e}",
+                    order.id
+                );
+                continue;
+            }
+            Err(_) => {
+                warn!(
+                    "order {}: hold invoice lookup timed out, retrying next tick",
+                    order.id
+                );
+                continue;
+            }
+        };
+        match unmarked_claim_step(state) {
+            UnmarkedClaimStep::StampSettled => {
+                match crate::db::stamp_hold_settled(ctx.pool(), order.id).await {
+                    Ok(true) => info!(
+                        "order {}: hold invoice settled at LND; marker written, payout follows",
+                        order.id
+                    ),
+                    Ok(false) => {}
+                    Err(e) => error!("order {}: could not write the settled marker: {e}", order.id),
+                }
+            }
+            UnmarkedClaimStep::HandBack => {
+                match crate::db::hand_back_release_claim(
+                    ctx.pool(),
+                    order.id,
+                    UNMARKED_CLAIM_GRACE_SECS,
+                )
+                .await
+                {
+                    Ok(true) => error!(
+                        "order {}: release claimed but the hold invoice was never settled; claim handed back, the seller can release again",
+                        order.id
+                    ),
+                    Ok(false) => error!(
+                        "order {}: release claimed, hold invoice still held, and the claim cannot be handed back; needs an operator",
+                        order.id
+                    ),
+                    Err(e) => error!("order {}: could not hand the release claim back: {e}", order.id),
+                }
+            }
+            UnmarkedClaimStep::Alert => error!(
+                "order {}: release claimed but LND reports the hold invoice as {state:?}; no payout, needs an operator",
+                order.id
+            ),
+        }
+    }
 }
 
 /// Floor of the payout-reconcile grace window, in seconds.
@@ -1909,6 +2058,26 @@ async fn job_process_bond_payouts(ctx: AppContext) {
 mod tests {
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+
+    #[test]
+    fn an_unmarked_claim_follows_what_lnd_says() {
+        use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
+        assert_eq!(
+            unmarked_claim_step(Some(InvoiceState::Settled)),
+            UnmarkedClaimStep::StampSettled
+        );
+        assert_eq!(
+            unmarked_claim_step(Some(InvoiceState::Accepted)),
+            UnmarkedClaimStep::HandBack
+        );
+        for state in [Some(InvoiceState::Canceled), Some(InvoiceState::Open), None] {
+            assert_eq!(
+                unmarked_claim_step(state),
+                UnmarkedClaimStep::Alert,
+                "{state:?}"
+            );
+        }
+    }
     use crate::config::MOSTRO_CONFIG;
     use uuid::Uuid;
 

@@ -84,10 +84,19 @@ async fn main() -> Result<()> {
     };
 
     // bipnip: seal any hold-invoice preimage still stored in cleartext (src/sealed.rs).
+    // Fail closed: an unsealed-at-rest preimage is exactly what the sealing
+    // exists to prevent, so a database that cannot be sealed is not a
+    // database the daemon serves.
     match sealed::seal_stored(get_db_pool().as_ref()).await {
         Ok(0) => {}
         Ok(n) => tracing::info!("sealed {n} hold-invoice preimages stored in cleartext"),
-        Err(e) => tracing::error!("could not seal the preimages stored in cleartext: {e}"),
+        Err(e) => {
+            tracing::error!(
+                "refusing to start: could not seal the preimages stored in cleartext: {e}"
+            );
+            eprintln!("fatal: could not seal the preimages stored in cleartext: {e}");
+            exit(1);
+        }
     }
 
     // Serbero, the dispute assistant: the configured key must be a read-only
@@ -445,6 +454,11 @@ async fn main() -> Result<()> {
     }
     // Start RPC server if enabled
     if RpcServer::is_enabled() {
+        if let Some(reason) = RpcServer::startup_refusal() {
+            tracing::error!("refusing to start: {reason}");
+            eprintln!("fatal: {reason}");
+            std::process::exit(1);
+        }
         let rpc_server = RpcServer::new();
         let rpc_keys = mostro_keys.clone();
         let rpc_pool = get_db_pool();
