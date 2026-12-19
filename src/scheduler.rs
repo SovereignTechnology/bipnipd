@@ -432,6 +432,15 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                                 "order {}: re-driving stranded buyer payout (settled, unpaid)",
                                 order.id
                             );
+                            // The release may have died before it released the
+                            // taker bonds; do what it would have (only bonds still
+                            // active are touched, so a second pass is a no-op).
+                            crate::app::bond::release_taker_bonds_for_order_or_warn(
+                                ctx.pool(),
+                                order.id,
+                                "stranded_redrive",
+                            )
+                            .await;
                             if let Err(e) = do_payment(&ctx, order.clone(), None).await {
                                 error!("{e}");
                             }
@@ -468,16 +477,26 @@ pub(crate) enum UnmarkedClaimStep {
     HandBack,
     /// Cancelled, missing or never paid: no escrow to pay from. Alert only.
     Alert,
+    /// A claim already handed back whose settle LND now reports: the escrow
+    /// was released after all. Take the release forward; the re-drive pays.
+    TakeForward,
+    /// A claim already handed back, not settled at LND: nothing to do.
+    Leave,
 }
 
 pub(crate) fn unmarked_claim_step(
     state: Option<fedimint_tonic_lnd::lnrpc::invoice::InvoiceState>,
+    handed_back: bool,
 ) -> UnmarkedClaimStep {
     use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
-    match state {
-        Some(InvoiceState::Settled) => UnmarkedClaimStep::StampSettled,
-        Some(InvoiceState::Accepted) => UnmarkedClaimStep::HandBack,
-        Some(InvoiceState::Canceled) | Some(InvoiceState::Open) | None => UnmarkedClaimStep::Alert,
+    match (handed_back, state) {
+        (false, Some(InvoiceState::Settled)) => UnmarkedClaimStep::StampSettled,
+        (false, Some(InvoiceState::Accepted)) => UnmarkedClaimStep::HandBack,
+        (false, Some(InvoiceState::Canceled) | Some(InvoiceState::Open) | None) => {
+            UnmarkedClaimStep::Alert
+        }
+        (true, Some(InvoiceState::Settled)) => UnmarkedClaimStep::TakeForward,
+        (true, _) => UnmarkedClaimStep::Leave,
     }
 }
 
@@ -534,7 +553,8 @@ async fn resolve_unmarked_release_claims(ctx: &AppContext) {
                 continue;
             }
         };
-        match unmarked_claim_step(state) {
+        let handed_back = order.status != Status::SettledHoldInvoice.to_string();
+        match unmarked_claim_step(state, handed_back) {
             UnmarkedClaimStep::StampSettled => {
                 match crate::db::stamp_hold_settled(ctx.pool(), order.id).await {
                     Ok(true) => info!(
@@ -568,6 +588,20 @@ async fn resolve_unmarked_release_claims(ctx: &AppContext) {
                 "order {}: release claimed but LND reports the hold invoice as {state:?}; no payout, needs an operator",
                 order.id
             ),
+            UnmarkedClaimStep::TakeForward => {
+                match crate::db::mark_release_settled(ctx.pool(), order.id).await {
+                    Ok(true) => error!(
+                        "order {}: a handed-back release settled at LND after all; release taken forward, payout follows",
+                        order.id
+                    ),
+                    Ok(false) => error!(
+                        "order {}: a handed-back release settled at LND but the order has moved on; needs an operator",
+                        order.id
+                    ),
+                    Err(e) => error!("order {}: could not take the release forward: {e}", order.id),
+                }
+            }
+            UnmarkedClaimStep::Leave => {}
         }
     }
 }
@@ -2063,17 +2097,34 @@ mod tests {
     fn an_unmarked_claim_follows_what_lnd_says() {
         use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
         assert_eq!(
-            unmarked_claim_step(Some(InvoiceState::Settled)),
+            unmarked_claim_step(Some(InvoiceState::Settled), false),
             UnmarkedClaimStep::StampSettled
         );
         assert_eq!(
-            unmarked_claim_step(Some(InvoiceState::Accepted)),
+            unmarked_claim_step(Some(InvoiceState::Accepted), false),
             UnmarkedClaimStep::HandBack
         );
         for state in [Some(InvoiceState::Canceled), Some(InvoiceState::Open), None] {
             assert_eq!(
-                unmarked_claim_step(state),
+                unmarked_claim_step(state, false),
                 UnmarkedClaimStep::Alert,
+                "{state:?}"
+            );
+        }
+        // Handed back: only a settle LND reports moves it, and forward.
+        assert_eq!(
+            unmarked_claim_step(Some(InvoiceState::Settled), true),
+            UnmarkedClaimStep::TakeForward
+        );
+        for state in [
+            Some(InvoiceState::Accepted),
+            Some(InvoiceState::Canceled),
+            Some(InvoiceState::Open),
+            None,
+        ] {
+            assert_eq!(
+                unmarked_claim_step(state, true),
+                UnmarkedClaimStep::Leave,
                 "{state:?}"
             );
         }

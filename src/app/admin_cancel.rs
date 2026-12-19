@@ -286,7 +286,9 @@ pub async fn admin_cancel_action(
             order.id
         );
         crate::util::republish_winning_state_after_cas_miss(pool, my_keys, order.id).await;
-        return Ok(());
+        // The cancel did not happen: say so, as the pending-order cancel does,
+        // rather than report success for a cancel that never committed.
+        return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
     // We create a Message for cancel
     let message = Message::new_order(

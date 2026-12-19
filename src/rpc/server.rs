@@ -44,6 +44,12 @@ pub fn refusal_reason(enabled: bool, token: Option<&str>) -> Option<String> {
             "[rpc].auth_token is shorter than {MIN_AUTH_TOKEN_LEN} bytes. Generate one with \
              `openssl rand -hex 32` and restart."
         )),
+        // Callers send the token without the spaces, and the service compares it
+        // as configured: a padded token could never match. Refuse it here.
+        Some(t) if token.is_some_and(|raw| raw.len() != t.len()) => Some(
+            "[rpc].auth_token has spaces or line breaks around it; remove them and restart."
+                .to_string(),
+        ),
         Some(_) => None,
     }
 }
@@ -159,6 +165,18 @@ mod tests {
             refusal_reason(true, Some(&padded)).is_some(),
             "length after trim"
         );
+        let strong = "0123456789abcdef0123456789abcdef";
+        assert!(refusal_reason(true, Some(strong)).is_none());
+        for padded in [
+            format!(" {strong}"),
+            format!("{strong}\n"),
+            format!("\t{strong} "),
+        ] {
+            assert!(
+                refusal_reason(true, Some(&padded)).is_some(),
+                "a padded token never matches what callers send: {padded:?}"
+            );
+        }
     }
 
     #[test]

@@ -1390,10 +1390,18 @@ pub async fn find_unmarked_release_claims(
         r#"
           SELECT *
           FROM orders
-          WHERE status = 'settled-hold-invoice'
-            AND hold_settled_at IS NULL
+          WHERE hold_settled_at IS NULL
             AND payout_payment_hash IS NULL
-            AND (release_claimed_at IS NULL OR release_claimed_at < ?)
+            AND (
+              (status = 'settled-hold-invoice'
+                AND (release_claimed_at IS NULL OR release_claimed_at < ?1))
+              -- Handed back: the settle may still land, or have landed while
+              -- the process was down. Kept in view until LND says it settled
+              -- (then the release goes forward) or a new release claims it.
+              OR (status IN ('fiat-sent', 'dispute')
+                AND release_claimed_at IS NOT NULL
+                AND release_claimed_at < ?1)
+            )
         "#,
     )
     .bind(cutoff)
@@ -5436,6 +5444,46 @@ mod tests {
         );
         assert!(!found.contains(&fresh), "a release may still be settling");
         assert!(!found.contains(&marked), "settled rows are the re-drive's");
+    }
+
+    #[tokio::test]
+    async fn a_handed_back_claim_stays_in_view_until_its_settle_is_known() {
+        let pool = setup_orders_db().await.unwrap();
+        let handed = uuid::Uuid::new_v4();
+        let never = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, handed, Some(3600), Some("dispute")).await;
+        assert!(super::hand_back_release_claim(&pool, handed, 600)
+            .await
+            .unwrap());
+        // An order in the same status that no release ever claimed.
+        insert_unmarked_claim(&pool, never, Some(3600), Some("fiat-sent")).await;
+        sqlx::query(
+            "UPDATE orders SET status = 'fiat-sent', release_claimed_at = NULL WHERE id = ?",
+        )
+        .bind(never)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let found = |pool: sqlx::SqlitePool| async move {
+            super::find_unmarked_release_claims(&pool, 600)
+                .await
+                .unwrap()
+                .iter()
+                .map(|o| o.id)
+                .collect::<Vec<_>>()
+        };
+        let seen = found(pool.clone()).await;
+        assert!(seen.contains(&handed), "{seen:?}");
+        assert!(!seen.contains(&never), "never claimed: nothing to recover");
+
+        // The settle is found to have landed: the release goes forward and the
+        // order leaves this view for the re-drive's.
+        assert!(super::mark_release_settled(&pool, handed).await.unwrap());
+        let (status, marker) = status_and_marker(&pool, handed).await;
+        assert_eq!(status, "settled-hold-invoice");
+        assert!(marker.is_some());
+        assert!(!found(pool.clone()).await.contains(&handed));
     }
 
     #[tokio::test]

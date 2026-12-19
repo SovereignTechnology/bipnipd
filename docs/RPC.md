@@ -288,8 +288,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let channel = Channel::from_static("http://127.0.0.1:50051")
         .connect()
         .await?;
-    
-    let mut client = AdminServiceClient::new(channel);
+
+    // The daemon's [rpc].auth_token; every RPC must carry it.
+    let bearer: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {}", std::env::var("BIPNIPD_RPC_TOKEN")?).parse()?;
+    let mut client =
+        AdminServiceClient::with_interceptor(channel, move |mut request: tonic::Request<()>| {
+            request.metadata_mut().insert("authorization", bearer.clone());
+            Ok(request)
+        });
     
     let request = tonic::Request::new(CancelOrderRequest {
         order_id: "550e8400-e29b-41d4-a716-446655440000".to_string(),
@@ -311,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Authentication
 
-**Required.** The daemon refuses to start with `[rpc].enabled = true` and no `[rpc].auth_token` (see `startup_refusal`); a blank token counts as none, and a token shorter than 32 bytes (after trimming) is refused too. Generate one with `openssl rand -hex 32`. When the token is set, every RPC — mutating and read-only alike — must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time.
+**Required.** The daemon refuses to start with `[rpc].enabled = true` and no `[rpc].auth_token` (see `startup_refusal`); a blank token counts as none, and a token shorter than 32 bytes, or one with spaces or line breaks around it, is refused too. Generate one with `openssl rand -hex 32`. When the token is set, every RPC — mutating and read-only alike — must carry the gRPC metadata header `authorization: Bearer <token>`; a missing or wrong token is refused with `PERMISSION_DENIED` before anything is read or written. The comparison is constant-time.
 
 Every RPC also refuses non-loopback peers: the RPC is a loopback-only admin surface. A forwarder (SSH tunnel, sidecar, reverse proxy) shows up as a loopback peer, so the token is what authenticates the operator behind it. Missing peer information is refused.
 
@@ -322,7 +329,7 @@ auth_token = "<output of: openssl rand -hex 32>"
 
 ```bash
 grpcurl -plaintext -import-path proto -proto admin.proto \
-  -H 'authorization: Bearer a-long-random-string' \
+  -H "authorization: Bearer $BIPNIPD_RPC_TOKEN" \
   -d '{"enabled": true}' \
   127.0.0.1:50051 mostro.admin.v1.AdminService/SetMaintenanceMode
 ```
