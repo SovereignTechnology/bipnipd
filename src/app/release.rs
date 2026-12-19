@@ -284,15 +284,23 @@ pub async fn check_failure_retries(
 
 /// Moves an order out of `fiat-sent` or `dispute` into `settled-hold-invoice`, once (issue #904): true for the
 /// one caller whose compare-and-swap did it, false for any other, however it came to ask.
+///
+/// The claim records when it was made and the status it came from, so the scheduler can resolve a claim
+/// whose settle never completed (`crate::db::find_unmarked_release_claims`): until `hold_settled_at` is
+/// written the escrow may not be settled, and nothing may pay out of it.
 async fn claim_release(pool: &Pool<Sqlite>, order_id: uuid::Uuid) -> Result<bool, MostroError> {
-    let moved = sqlx::query("UPDATE orders SET status = ? WHERE id = ? AND status IN (?, ?)")
-        .bind(Status::SettledHoldInvoice.to_string())
-        .bind(order_id)
-        .bind(Status::FiatSent.to_string())
-        .bind(Status::Dispute.to_string())
-        .execute(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let moved = sqlx::query(
+        "UPDATE orders SET status = ?1, release_claimed_at = ?2, release_prior_status = status \
+         WHERE id = ?3 AND status IN (?4, ?5)",
+    )
+    .bind(Status::SettledHoldInvoice.to_string())
+    .bind(chrono::Utc::now().timestamp())
+    .bind(order_id)
+    .bind(Status::FiatSent.to_string())
+    .bind(Status::Dispute.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     Ok(moved.rows_affected() == 1)
 }
 
@@ -409,7 +417,8 @@ pub async fn release_action(
     if let Err(e) = settle_seller_hold_invoice(event, escrow, Action::Released, false, &order).await
     {
         let reverted = sqlx::query(
-            "UPDATE orders SET status = ? WHERE id = ? AND status = ? AND hold_settled_at IS NULL",
+            "UPDATE orders SET status = ? WHERE id = ? AND status = ? AND hold_settled_at IS NULL \
+             AND payout_payment_hash IS NULL",
         )
         .bind(&prior_status)
         .bind(order.id)
@@ -424,13 +433,21 @@ pub async fn release_action(
         }
         return Err(e);
     }
-    // The invoice is settled: record it before anything that can fail.
-    sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
-        .bind(chrono::Utc::now().timestamp())
-        .bind(order.id)
-        .execute(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // The invoice is settled: record it before anything that can fail. The
+    // settle call has no deadline, so the scheduler may have looked this claim
+    // up while it was still `Accepted` and handed it back
+    // (`crate::db::hand_back_release_claim`). The escrow IS settled now, so the
+    // release goes forward from there: the marker and the claim are written
+    // together, from any status the claim could have been handed back to.
+    let marked = crate::db::mark_release_settled(pool, order.id).await?;
+    if !marked {
+        tracing::error!(
+            "Order {}: hold invoice settled, but the order left the release path before it could be \
+             marked; it needs an operator",
+            order.id
+        );
+        return Err(MostroInternalErr(ServiceError::UpdateOrderStatusError));
+    }
 
     // Update order event with status SettledHoldInvoice
     order = update_order_event(my_keys, Status::SettledHoldInvoice, &order)
@@ -2233,6 +2250,7 @@ mod tests {
             .create(&pool)
             .await
             .unwrap();
+        crate::db::test_mark_hold_settled(&pool, order.id).await;
         let hash = "b".repeat(64);
         let token = crate::db::claim_order_payout(&pool, order.id, &hash)
             .await
@@ -2305,6 +2323,7 @@ mod tests {
             .create(&pool)
             .await
             .unwrap();
+        crate::db::test_mark_hold_settled(&pool, order.id).await;
         crate::db::claim_order_payout(&pool, order.id, &"ab".repeat(32))
             .await
             .unwrap()
@@ -2576,6 +2595,15 @@ mod tests {
             );
             let moved = Order::by_id(&pool, order.id).await.unwrap().unwrap();
             assert_eq!(moved.status, Status::SettledHoldInvoice.to_string());
+            let (claimed_at, prior): (Option<i64>, Option<String>) = sqlx::query_as(
+                "SELECT release_claimed_at, release_prior_status FROM orders WHERE id = ?",
+            )
+            .bind(order.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(claimed_at.is_some(), "the claim records when it was made");
+            assert_eq!(prior.as_deref(), Some(from.to_string().as_str()));
         }
         let mut pending = fiat_sent_sell_order(seller, buyer);
         pending.status = Status::Pending.to_string();
@@ -3781,6 +3809,7 @@ mod tests {
         let mut order = fiat_sent_sell_order(seller, buyer);
         order.status = Status::SettledHoldInvoice.to_string();
         let order = order.create(pool).await.unwrap();
+        crate::db::test_mark_hold_settled(pool, order.id).await;
         let hash = "a".repeat(64);
         let token = crate::db::claim_order_payout(pool, order.id, &hash)
             .await

@@ -176,7 +176,11 @@ fn default_payout_max_retries() -> u32 {
 }
 
 fn default_slash_node_share_pct() -> f64 {
-    0.5
+    // The node used to keep half of every slash by default, which made the
+    // operator a direct beneficiary of arbitration outcomes. Default to 0:
+    // the losing party's whole share goes to the counterparty, and the
+    // operator opts into a node share explicitly in settings.toml.
+    0.0
 }
 
 /// Validating deserializer for `slash_node_share_pct`. Rejects anything
@@ -1180,7 +1184,7 @@ mod anti_abuse_bond_tests {
         assert_eq!(cfg.base_amount_sats, 1_000);
         assert_eq!(cfg.payout_invoice_window_seconds, 300);
         assert_eq!(cfg.payout_max_retries, 5);
-        assert_eq!(cfg.slash_node_share_pct, 0.5);
+        assert_eq!(cfg.slash_node_share_pct, 0.0);
         assert_eq!(cfg.payout_claim_window_days, 15);
         assert_eq!(cfg.bond_cltv_delta, None);
         assert_eq!(cfg.cltv_delta(144), 432);
