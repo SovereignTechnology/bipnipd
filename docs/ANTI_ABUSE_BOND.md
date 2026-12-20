@@ -2527,11 +2527,19 @@ slash time, Phase 2 §7.3 step 4.1), so retaining a fraction
 is free. `slash_node_share_pct` is the knob that decides what fraction
 that is. bipnip defaults to **0.0**: no node share is taken at slash
 time, and the whole slash is owed to the wronged counterparty, so the
-operator is not a direct beneficiary of the arbitration it runs. One
-exception: if no payout invoice is held when the claim window ends (the
-counterparty never sent one, or a payment to the one it sent failed and
-no replacement came in time), the bond is forfeited and the node keeps
-the full amount (the forfeit path in `src/app/bond/payout.rs`). (Upstream Mostro defaults
+operator is not a direct beneficiary of the arbitration it runs. The
+exception is a payout that never completes: the node then keeps the full
+amount (the state machine in `src/app/bond/payout.rs`). The cutoffs
+differ by state:
+
+- `PendingPayout` with no invoice held (never sent, or cleared after a
+  payment that failed for good inside the claim window): forfeited by
+  the first scheduler pass after the window ends. Until that pass runs,
+  an invoice is still accepted, and an accepted invoice prevents the
+  forfeit.
+- `Failed` (a payment that failed for good after the window ended): a
+  replacement invoice is accepted only while the window is still open,
+  which by then it is not. (Upstream Mostro defaults
 to 0.5.) Operators opt into a node share explicitly:
 
 - `0.0` — the default, "winner takes all". Solver compensation is
