@@ -2859,6 +2859,13 @@ mod tests {
             .create(&pool)
             .await
             .unwrap();
+        // bipnip: a payout is claimable only once the escrow is known settled.
+        sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+            .bind(chrono::Utc::now().timestamp())
+            .bind(order.id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let hash = "b".repeat(64);
         let token = crate::db::claim_order_payout(&pool, order.id, &hash)
             .await
@@ -3098,6 +3105,13 @@ mod tests {
                 .build();
             let order = settled_order(Keys::generate().public_key(), Keys::generate().public_key())
                 .create(&pool)
+                .await
+                .unwrap();
+            // bipnip: a payout is claimable only once the escrow is known settled.
+            sqlx::query("UPDATE orders SET hold_settled_at = ? WHERE id = ?")
+                .bind(chrono::Utc::now().timestamp())
+                .bind(order.id)
+                .execute(&pool)
                 .await
                 .unwrap();
             (pool, ctx, order)
