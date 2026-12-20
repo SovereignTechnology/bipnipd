@@ -2525,10 +2525,13 @@ The split solves this without introducing a new payment rail: the
 slash already routes through Mostro's wallet (the HTLC is settled at
 slash time, Phase 2 §7.3 step 4.1), so retaining a fraction
 is free. `slash_node_share_pct` is the knob that decides what fraction
-that is. bipnip defaults to **0.0**: the whole slash goes to the wronged
-counterparty, so the operator is not a direct beneficiary of the
-arbitration it runs. (Upstream Mostro defaults to 0.5.) Operators opt
-into a node share explicitly:
+that is. bipnip defaults to **0.0**: no node share is taken at slash
+time, and the whole slash is owed to the wronged counterparty, so the
+operator is not a direct beneficiary of the arbitration it runs. One
+exception: if the counterparty never claims the payout within the claim
+window, the bond is forfeited and the node keeps the full amount
+(the forfeit path in `src/app/bond/payout.rs`). (Upstream Mostro defaults
+to 0.5.) Operators opt into a node share explicitly:
 
 - `0.0` — the default, "winner takes all". Solver compensation is
   handled out of band (e.g. a separate fee, donations, or volunteer
