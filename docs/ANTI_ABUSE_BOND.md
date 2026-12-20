@@ -2527,20 +2527,26 @@ slash time, Phase 2 §7.3 step 4.1), so retaining a fraction
 is free. `slash_node_share_pct` is the knob that decides what fraction
 that is. bipnip defaults to **0.0**: no node share is taken at slash
 time, and the whole slash is owed to the wronged counterparty, so the
-operator is not a direct beneficiary of the arbitration it runs. The
-exception is a payout that never completes: the node then keeps the full
-amount (the state machine in `src/app/bond/payout.rs`). The cutoffs
-differ by state:
+operator is not a direct beneficiary of the arbitration it runs. Two
+cases leave the counterparty's share with the node (the state machine in
+`src/app/bond/payout.rs`):
 
-- `PendingPayout` with no invoice held (never sent, or cleared after a
-  payment that failed for good inside the claim window): forfeited by
-  the first scheduler pass after the window ends. Until that pass runs,
-  an invoice is still accepted, and an accepted invoice prevents the
-  forfeit.
-- `Failed` (a payment that failed for good after the window ended): a
-  replacement invoice is accepted only while the window is still open,
-  which by then it is not. (Upstream Mostro defaults
-to 0.5.) Operators opt into a node share explicitly:
+- **Forfeited:** a `PendingPayout` bond with no invoice held (never
+  sent, or cleared after a payment that failed for good inside the claim
+  window) is forfeited when a scheduler pass that processes it runs after
+  the window ends, and the node keeps the full amount. That is not
+  always the first pass after the deadline: a range child whose parent
+  bond is still `Locked` is skipped until the parent settles. Until the
+  forfeiting pass runs, an invoice is still accepted, and an accepted
+  invoice prevents the forfeit.
+- **Failed:** a payment that fails for good after the window ended moves
+  the bond to `Failed`, not `Forfeited`. The counterparty's share is
+  stranded in the node's wallet for operator review, not retained as the
+  node's. A replacement invoice is accepted only while the window is
+  still open, which by then it is not.
+
+Upstream Mostro defaults to 0.5. Operators opt into a node share
+explicitly:
 
 - `0.0` — the default, "winner takes all". Solver compensation is
   handled out of band (e.g. a separate fee, donations, or volunteer
