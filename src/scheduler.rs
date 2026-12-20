@@ -435,12 +435,17 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                             // The release may have died before it released the
                             // taker bonds; do what it would have (only bonds still
                             // active are touched, so a second pass is a no-op).
-                            crate::app::bond::release_taker_bonds_for_order_or_warn(
-                                ctx.pool(),
-                                order.id,
-                                "stranded_redrive",
-                            )
-                            .await;
+                            // Not for a disputed order: a solver's settle may have
+                            // died before it applied its bond directive, and a
+                            // refund here would take a slash it ordered away.
+                            if redrive_may_release_taker_bonds(ctx.pool(), order.id).await {
+                                crate::app::bond::release_taker_bonds_for_order_or_warn(
+                                    ctx.pool(),
+                                    order.id,
+                                    "stranded_redrive",
+                                )
+                                .await;
+                            }
                             if let Err(e) = do_payment(&ctx, order.clone(), None).await {
                                 error!("{e}");
                             }
@@ -458,6 +463,30 @@ async fn job_retry_failed_payments(ctx: AppContext) {
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
         }
     });
+}
+
+/// Whether the stranded-payout re-drive may release an order's taker bonds.
+/// Only for an order that never had a dispute: a disputed order's bonds are
+/// the solver's to resolve, and an AdminSettle that died between its settle
+/// and its bond directive would otherwise see a slash it ordered refunded.
+/// Those bonds stay `Locked` (LND's CLTV expiry is the backstop), as before
+/// the re-drive released anything. A lookup that fails releases nothing.
+async fn redrive_may_release_taker_bonds(pool: &sqlx::SqlitePool, order_id: uuid::Uuid) -> bool {
+    match sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM disputes WHERE order_id = ?)")
+        .bind(order_id)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(0) => true,
+        Ok(_) => {
+            info!("order {order_id}: disputed; stranded re-drive leaves its taker bonds to the solver's resolution");
+            false
+        }
+        Err(e) => {
+            error!("order {order_id}: dispute lookup failed, taker bonds left as they are: {e}");
+            false
+        }
+    }
 }
 
 /// How old a release claim with no settled marker must be before the
@@ -3453,6 +3482,28 @@ mod tests {
             .expect("must not wait for the interval")
             .unwrap();
         assert_eq!(reason, InfoWake::MaintenanceChanged);
+    }
+
+    #[tokio::test]
+    async fn the_redrive_leaves_a_disputed_orders_taker_bonds_alone() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let plain = uuid::Uuid::new_v4();
+        let disputed = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO disputes (id, order_id, status, order_previous_status, created_at) \
+             VALUES (?, ?, 'settled', 'dispute', 0)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(disputed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(redrive_may_release_taker_bonds(&pool, plain).await);
+        assert!(!redrive_may_release_taker_bonds(&pool, disputed).await);
+        pool.close().await;
+        // A lookup that cannot run releases nothing.
+        assert!(!redrive_may_release_taker_bonds(&pool, plain).await);
     }
 
     #[tokio::test]
