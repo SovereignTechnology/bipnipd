@@ -86,7 +86,7 @@ mod tests {
 
     // Fake settings for the test
     const NOSTR_SETTINGS: &str = r#"[nostr]
-                                    nsec_privkey = 'nsec13as48eum93hkg7plv526r9gjpa0uc52zysqm93pmnkca9e69x6tsdjmdxd'
+                                    nsec_privkey = 'nsec13as48eum93hkg7plv526r9gjpa0uc52zysqm93pmnkca9e69x6tsdjmdxd'  # gitleaks:allow (Mostro's public test nsec)
                                     relays = ['wss://relay.damus.io','wss://relay.mostro.network']"#;
 
     const LIGHTNING_SETTINGS: &str = r#"[lightning]
