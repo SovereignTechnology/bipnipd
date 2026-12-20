@@ -16,12 +16,12 @@ ignore = [
     # 2026-12-20: rustls-pemfile 1.x reads the operator's LND tls.cert in fedimint-tonic-lnd (lib.rs, `certs()`).
     # 0.4.0 is its latest release and every release requires rustls-pemfile ^1. Unmaintained only, no vulnerability.
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 1 via fedimint-tonic-lnd 0.4.0 (latest); parses the local LND cert only" },
-    # 2026-12-20: heapless 0.8.0 reaches us only through faster-hex 0.10.0 (nostr 0.45's hex encoding, built without
+    # 2026-12-20: heapless 0.8.0 reaches us only through faster-hex 0.10.1 (nostr 0.45's hex encoding, built without
     # its `alloc` feature), whose src/encode.rs uses only `heapless::Vec::new`/`resize` and `String::from_utf8`:
     # never an IntoIter, Deque, HistoryBuf, IndexMap, Spsc, sorted list or pool, which is every API the nine
-    # advisories of 2026-11-18 name. The fix is heapless 0.9.4, which needs faster-hex >= 2.0, and faster-hex 1.0
-    # and 2.x declare Rust 1.95 while rust-toolchain.toml pins 1.94.0. Drop these when the toolchain moves to 1.95
-    # and faster-hex can follow.
+    # advisories of 2026-11-18 name. faster-hex 1.0 (heapless optional and off) or 2.x (heapless 0.9.4, the fix)
+    # would clear them, but both declare Rust 1.95 while rust-toolchain.toml pins 1.94.0. Drop these when the
+    # toolchain moves to 1.95 and faster-hex can follow.
     { id = "RUSTSEC-2026-0574", reason = "heapless 0.8 via faster-hex: sorted_linked_list::FindMutView not used" },
     { id = "RUSTSEC-2026-0575", reason = "heapless 0.8 via faster-hex: spsc::Spsc not used" },
     { id = "RUSTSEC-2026-0576", reason = "heapless 0.8 via faster-hex: IndexMap not used" },
