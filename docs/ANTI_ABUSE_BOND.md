@@ -112,9 +112,9 @@ slash_on_waiting_timeout = false
 # Fraction of a slashed bond that the node retains. The remainder is
 # paid out to the winning counterparty as before. The node share is
 # meant to fund solver compensation for dispute work (see §15.4).
-# 0.0 = full payout to counterparty (legacy behaviour);
+# 0.0 = full payout to counterparty (the default);
 # 1.0 = node keeps everything.
-slash_node_share_pct = 0.5
+slash_node_share_pct = 0.0
 
 # Bond payout retries (applies once a bond is slashed and Mostro needs
 # a payout invoice from the winning counterparty for its share).
@@ -2525,19 +2525,38 @@ The split solves this without introducing a new payment rail: the
 slash already routes through Mostro's wallet (the HTLC is settled at
 slash time, Phase 2 §7.3 step 4.1), so retaining a fraction
 is free. `slash_node_share_pct` is the knob that decides what fraction
-that is. Defaults to **0.5** as a reasonable starting point — half to
-the wronged counterparty (preserves the deterrent: the cheater still
-funds their victim), half to the node (funds solver compensation and
-operations). Operators are free to set it elsewhere:
+that is. bipnip defaults to **0.0**: no node share is taken at slash
+time, and the whole slash is owed to the wronged counterparty, so the
+operator is not a direct beneficiary of the arbitration it runs. Two
+cases leave the counterparty's share with the node (the state machine in
+`src/app/bond/payout.rs`):
 
-- `0.0` — legacy "winner takes all" behaviour. Choose this if solver
-  compensation is handled out of band (e.g. a separate fee, donations,
-  or volunteer solvers).
+- **Forfeited:** a `PendingPayout` bond with no invoice held (never
+  sent, or cleared after a payment that failed for good inside the claim
+  window) is forfeited when a scheduler pass that processes it runs after
+  the window ends, and the node keeps the full amount. That is not
+  always the first pass after the deadline: a range child whose parent
+  bond is still `Locked` is skipped until the parent settles. Until the
+  forfeiting pass runs, an invoice is still accepted, and an accepted
+  invoice prevents the forfeit.
+- **Failed:** a payment that fails for good after the window ended moves
+  the bond to `Failed`, not `Forfeited`. The counterparty's share is
+  stranded in the node's wallet for operator review, not retained as the
+  node's. A replacement invoice is accepted only while the window is
+  still open, which by then it is not.
+
+Upstream Mostro defaults to 0.5. Operators opt into a node share
+explicitly:
+
+- `0.0` — the default, "winner takes all". Solver compensation is
+  handled out of band (e.g. a separate fee, donations, or volunteer
+  solvers).
 - `1.0` — node retains the entire slash. Only sensible when the bond
   is intended purely as a sybil/abuse cost and the operator does not
   want any redistributive component.
-- `0.5` — recommended default; balances victim restitution against
-  funding the dispute-handling work the bond exists to motivate.
+- `0.5` — half to the wronged counterparty (the cheater still funds
+  their victim), half to the node (funds solver compensation and
+  operations).
 
 The split being **public** (exposed in the Mostro info event per §13.1)
 is important: a user must be able to see the policy before they

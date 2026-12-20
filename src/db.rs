@@ -1332,6 +1332,158 @@ pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, Mostro
     Ok(order)
 }
 
+// Drop-when: MostroP2P/mostro#1146 (upstream's durable record of owed Lightning work)
+/// Orders whose escrow is settled but whose buyer payout never got claimed:
+/// either the process died between the hold-invoice settle and the payout
+/// claim, or `dispatch_payout` failed before it claimed. These carry no
+/// `failed_payment` flag (nothing observed a failure), so
+/// `find_failed_payment` never sees them; without this query they sit in
+/// `settled-hold-invoice` forever with the sats unpaid.
+///
+/// Only rows with `hold_settled_at` set are returned, once it is older than
+/// `older_than_secs` seconds (so a release in flight is not raced). The
+/// marker is the only proof the escrow is settled: the fork's release claims
+/// `settled-hold-invoice` BEFORE it settles (issue #904) and writes the marker
+/// after the settle returns, so a row without it may hold an escrow that was
+/// never settled. Those rows go through [`find_unmarked_release_claims`] and
+/// an LND lookup instead. The `payout_payment_hash IS NULL` predicate keeps
+/// in-flight or completed payouts out; clearing the failure flag is not
+/// required.
+pub async fn find_stranded_settled_unpaid(
+    pool: &SqlitePool,
+    older_than_secs: i64,
+) -> Result<Vec<Order>, MostroError> {
+    let cutoff = chrono::Utc::now().timestamp() - older_than_secs;
+    let order = sqlx::query_as::<_, Order>(
+        r#"
+          SELECT *
+          FROM orders
+          WHERE status = 'settled-hold-invoice'
+            AND payout_payment_hash IS NULL
+            AND failed_payment = 0
+            AND hold_settled_at IS NOT NULL
+            AND hold_settled_at < ?
+        "#,
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    Ok(order)
+}
+
+/// Orders in `settled-hold-invoice` with no `hold_settled_at` and no payout
+/// claim, whose release claim is older than `older_than_secs` seconds (or
+/// predates `release_claimed_at`). Each is either settled with the marker
+/// never written (crash after the settle) or claimed with the escrow never
+/// settled (crash before it, or a settle still hanging). Only LND can tell
+/// which: the scheduler looks each hold invoice up and then calls
+/// [`stamp_hold_settled`] or [`hand_back_release_claim`]. Nothing may pay out
+/// of these rows until then ([`claim_order_payout`] requires the marker).
+pub async fn find_unmarked_release_claims(
+    pool: &SqlitePool,
+    older_than_secs: i64,
+) -> Result<Vec<Order>, MostroError> {
+    let cutoff = chrono::Utc::now().timestamp() - older_than_secs;
+    sqlx::query_as::<_, Order>(
+        r#"
+          SELECT *
+          FROM orders
+          WHERE hold_settled_at IS NULL
+            AND payout_payment_hash IS NULL
+            AND (
+              (status = 'settled-hold-invoice'
+                AND (release_claimed_at IS NULL OR release_claimed_at < ?1))
+              -- Handed back: the settle may still land, or have landed while
+              -- the process was down. Kept in view until LND says it settled
+              -- (then the release goes forward) or a new release claims it.
+              OR (status IN ('fiat-sent', 'dispute')
+                AND release_claimed_at IS NOT NULL
+                AND release_claimed_at < ?1)
+            )
+        "#,
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// Test helper: give an order the settled marker its release would write.
+#[cfg(test)]
+pub(crate) async fn test_mark_hold_settled(pool: &SqlitePool, order_id: Uuid) {
+    sqlx::query("UPDATE orders SET hold_settled_at = 1700000100 WHERE id = ?")
+        .bind(order_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// LND reports the hold invoice of an unmarked claim as settled: record it.
+/// True when this call wrote the marker.
+pub async fn stamp_hold_settled(pool: &SqlitePool, order_id: Uuid) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE orders SET hold_settled_at = ?1 \
+         WHERE id = ?2 AND status = 'settled-hold-invoice' AND hold_settled_at IS NULL",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(order_id)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// LND reports the hold invoice of an unmarked claim as still held: the
+/// release never settled it, so the order goes back to the status it was
+/// claimed from and the seller can release again. Only a claim older than
+/// `older_than_secs`, still unmarked and with no payout claim, is handed
+/// back; a claim from before `release_prior_status` existed is not (no
+/// status to return to). True when this call handed it back.
+pub async fn hand_back_release_claim(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    older_than_secs: i64,
+) -> Result<bool, MostroError> {
+    let cutoff = chrono::Utc::now().timestamp() - older_than_secs;
+    let result = sqlx::query(
+        "UPDATE orders SET status = release_prior_status \
+         WHERE id = ?1 AND status = 'settled-hold-invoice' \
+           AND hold_settled_at IS NULL AND payout_payment_hash IS NULL \
+           AND release_prior_status IN ('fiat-sent', 'dispute') \
+           AND release_claimed_at < ?2",
+    )
+    .bind(order_id)
+    .bind(cutoff)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// The release's own settle returned: write `hold_settled_at` and, if the
+/// scheduler handed the claim back while the settle was still running, take
+/// the order forward to `settled-hold-invoice` again. The escrow is settled
+/// either way, so the release the seller asked for goes on. Refuses (false)
+/// when the order has left the release path altogether (cancelled, completed),
+/// which needs an operator.
+pub async fn mark_release_settled(pool: &SqlitePool, order_id: Uuid) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE orders SET status = 'settled-hold-invoice', \
+                hold_settled_at = COALESCE(hold_settled_at, ?1) \
+         WHERE id = ?2 \
+           AND (status = 'settled-hold-invoice' \
+                OR (status IN ('fiat-sent', 'dispute') AND release_claimed_at IS NOT NULL))",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(order_id)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Atomically claim the buyer payout for `order_id` by persisting the payout
 /// invoice's `payment_hash` (and a claim timestamp), but only while no payout is
 /// already in flight and the order is still `settled-hold-invoice`. Returns
@@ -1373,7 +1525,8 @@ pub async fn claim_order_payout(
     let claimed_at = chrono::Utc::now().timestamp();
     let result = sqlx::query(
         "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 \
-         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice'",
+         WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice' \
+           AND hold_settled_at IS NOT NULL",
     )
     .bind(payment_hash)
     .bind(claimed_at)
@@ -1568,7 +1721,8 @@ pub async fn find_unpaid_dev_fees(pool: &SqlitePool) -> Result<Vec<Order>, Mostr
         r#"
           SELECT *
           FROM orders
-          WHERE (status = 'settled-hold-invoice' OR status = 'success')
+          WHERE ((status = 'settled-hold-invoice' AND hold_settled_at IS NOT NULL)
+                 OR status = 'success')
             AND dev_fee > 0
             AND dev_fee_paid = 0
             AND (dev_fee_payment_hash IS NULL OR dev_fee_payment_hash = '')
@@ -2674,7 +2828,9 @@ mod tests {
                 cashu_escrow_locked_at integer,
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
-                hold_settled_at integer
+                hold_settled_at integer,
+                release_claimed_at integer,
+                release_prior_status varchar(32)
             )
             "#,
         )
@@ -2786,10 +2942,10 @@ mod tests {
             INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
                                 amount, fiat_code, fiat_amount, created_at, expires_at,
                                 failed_payment, payment_attempts, dev_fee, dev_fee_paid,
-                                dev_fee_payment_hash)
+                                dev_fee_payment_hash, hold_settled_at)
             VALUES (?1, 'buy', 'event123', ?2, 0, 'lightning',
                     100000, 'USD', 100, 1700000000, 1700086400,
-                    0, 0, ?3, ?4, ?5)
+                    0, 0, ?3, ?4, ?5, 1700000100)
             "#,
         )
         .bind(id)
@@ -4696,6 +4852,77 @@ mod tests {
         assert!(result.is_empty(), "Should not find orders with held_at = 0");
     }
 
+    // -- Tests for find_stranded_settled_unpaid --
+
+    #[tokio::test]
+    async fn test_find_stranded_settled_unpaid_picks_up_crash_window() {
+        let pool = setup_orders_db().await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let insert = |n: u128,
+                      status: &str,
+                      payout: Option<&str>,
+                      hold_settled_at: Option<i64>,
+                      failed: i64| {
+            let pool = pool.clone();
+            let id = uuid::Uuid::from_u128(n);
+            let status = status.to_string();
+            let payout = payout.map(|s| s.to_string());
+            async move {
+                sqlx::query(
+                    r#"INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
+                            amount, fiat_code, fiat_amount, created_at, expires_at,
+                            failed_payment, payment_attempts, hash, payout_payment_hash, hold_settled_at)
+                    VALUES (?1, 'buy', 'ev', ?2, 0, 'lightning', 100000, 'USD', 100,
+                            1700000000, 1700086400, ?3, 0, 'aa', ?4, ?5)"#,
+                )
+                .bind(id)
+                .bind(status)
+                .bind(failed)
+                .bind(payout)
+                .bind(hold_settled_at)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+        // Crash window: settled, hold_settled_at written long ago, no payout claim.
+        insert(1, "settled-hold-invoice", None, Some(now - 3600), 0).await;
+        // Status flipped but hold_settled_at never written: the escrow may
+        // never have been settled (AUD-04), so it is NOT re-driven here.
+        insert(2, "settled-hold-invoice", None, None, 0).await;
+        // In-flight: claimed just now — must NOT be picked up.
+        insert(3, "settled-hold-invoice", Some("bb"), Some(now), 0).await;
+        // Fresh settle inside the grace window — not picked up yet.
+        insert(4, "settled-hold-invoice", None, Some(now), 0).await;
+        // Already marked failed: owned by find_failed_payment.
+        insert(5, "settled-hold-invoice", None, Some(now - 3600), 1).await;
+
+        let found = super::find_stranded_settled_unpaid(&pool, 120)
+            .await
+            .unwrap();
+        let ids: Vec<uuid::Uuid> = found.iter().map(|o| o.id).collect();
+        assert!(
+            ids.contains(&uuid::Uuid::from_u128(1)),
+            "old settled row, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&uuid::Uuid::from_u128(2)),
+            "a row without the settled marker must never be re-driven, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&uuid::Uuid::from_u128(3)),
+            "claimed row must be excluded"
+        );
+        assert!(
+            !ids.contains(&uuid::Uuid::from_u128(4)),
+            "in-grace row must be excluded"
+        );
+        assert!(
+            !ids.contains(&uuid::Uuid::from_u128(5)),
+            "failed row must be excluded"
+        );
+    }
+
     // -- Tests for find_failed_payment --
 
     #[tokio::test]
@@ -4798,10 +5025,10 @@ mod tests {
         sqlx::query(
             r#"INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
                     amount, fiat_code, fiat_amount, created_at, expires_at,
-                    failed_payment, payment_attempts, dev_fee, dev_fee_paid)
+                    failed_payment, payment_attempts, dev_fee, dev_fee_paid, hold_settled_at)
             VALUES (?1, 'buy', 'ev1', ?2, 0, 'lightning',
                     100000, 'USD', 100, 1700000000, 1700086400,
-                    0, 0, 0, 0)"#,
+                    0, 0, 0, 0, 1700000100)"#,
         )
         .bind(id)
         .bind(status)
@@ -5117,6 +5344,217 @@ mod tests {
             .await
             .unwrap());
         assert!(payout_hash_of(&pool, id).await.is_none());
+    }
+
+    // -- AUD-04: a release claim without the settled marker pays nothing --
+
+    /// A row claimed by a release (`claim_release`) whose settle has not
+    /// returned: `settled-hold-invoice`, no marker, claim made `claimed_ago`
+    /// seconds ago (None: before `release_claimed_at` existed).
+    async fn insert_unmarked_claim(
+        pool: &SqlitePool,
+        id: uuid::Uuid,
+        claimed_ago: Option<i64>,
+        prior: Option<&str>,
+    ) {
+        sqlx::query(
+            r#"INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
+                    amount, fiat_code, fiat_amount, created_at, expires_at,
+                    failed_payment, payment_attempts, dev_fee, dev_fee_paid, hash,
+                    release_claimed_at, release_prior_status)
+            VALUES (?1, 'buy', 'ev1', 'settled-hold-invoice', 0, 'lightning',
+                    100000, 'USD', 100, 1700000000, 1700086400,
+                    0, 0, 300, 0, 'aa', ?2, ?3)"#,
+        )
+        .bind(id)
+        .bind(claimed_ago.map(|ago| chrono::Utc::now().timestamp() - ago))
+        .bind(prior)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn status_and_marker(pool: &SqlitePool, id: uuid::Uuid) -> (String, Option<i64>) {
+        sqlx::query_as::<_, (String, Option<i64>)>(
+            "SELECT status, hold_settled_at FROM orders WHERE id = ?",
+        )
+        .bind(id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_claimed_but_unsettled_release_is_never_paid() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, id, Some(3600), Some("fiat-sent")).await;
+
+        let stranded = super::find_stranded_settled_unpaid(&pool, 120)
+            .await
+            .unwrap();
+        assert!(stranded.iter().all(|o| o.id != id), "not re-driven");
+        assert_eq!(
+            super::claim_order_payout(&pool, id, &"c".repeat(64))
+                .await
+                .unwrap(),
+            None,
+            "the payout claim refuses a row without the settled marker"
+        );
+        assert!(payout_hash_of(&pool, id).await.is_none());
+        let fees = super::find_unpaid_dev_fees(&pool).await.unwrap();
+        assert!(
+            fees.iter().all(|o| o.id != id),
+            "no dev fee either (AUD-07)"
+        );
+
+        // Once LND confirms the settle, the marker opens all three.
+        assert!(super::stamp_hold_settled(&pool, id).await.unwrap());
+        assert!(!super::stamp_hold_settled(&pool, id).await.unwrap(), "once");
+        let fees = super::find_unpaid_dev_fees(&pool).await.unwrap();
+        assert!(fees.iter().any(|o| o.id == id));
+        assert!(super::claim_order_payout(&pool, id, &"c".repeat(64))
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn unmarked_claims_are_found_only_past_the_grace() {
+        let pool = setup_orders_db().await.unwrap();
+        let old = uuid::Uuid::new_v4();
+        let fresh = uuid::Uuid::new_v4();
+        let legacy = uuid::Uuid::new_v4();
+        let marked = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, old, Some(3600), Some("fiat-sent")).await;
+        insert_unmarked_claim(&pool, fresh, Some(5), Some("fiat-sent")).await;
+        insert_unmarked_claim(&pool, legacy, None, None).await;
+        insert_settled_order(&pool, marked, "settled-hold-invoice").await;
+
+        let found: Vec<uuid::Uuid> = super::find_unmarked_release_claims(&pool, 600)
+            .await
+            .unwrap()
+            .iter()
+            .map(|o| o.id)
+            .collect();
+        assert!(found.contains(&old), "{found:?}");
+        assert!(
+            found.contains(&legacy),
+            "a claim from before the column counts as old"
+        );
+        assert!(!found.contains(&fresh), "a release may still be settling");
+        assert!(!found.contains(&marked), "settled rows are the re-drive's");
+    }
+
+    #[tokio::test]
+    async fn a_handed_back_claim_stays_in_view_until_its_settle_is_known() {
+        let pool = setup_orders_db().await.unwrap();
+        let handed = uuid::Uuid::new_v4();
+        let never = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, handed, Some(3600), Some("dispute")).await;
+        assert!(super::hand_back_release_claim(&pool, handed, 600)
+            .await
+            .unwrap());
+        // An order in the same status that no release ever claimed.
+        insert_unmarked_claim(&pool, never, Some(3600), Some("fiat-sent")).await;
+        sqlx::query(
+            "UPDATE orders SET status = 'fiat-sent', release_claimed_at = NULL WHERE id = ?",
+        )
+        .bind(never)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let found = |pool: sqlx::SqlitePool| async move {
+            super::find_unmarked_release_claims(&pool, 600)
+                .await
+                .unwrap()
+                .iter()
+                .map(|o| o.id)
+                .collect::<Vec<_>>()
+        };
+        let seen = found(pool.clone()).await;
+        assert!(seen.contains(&handed), "{seen:?}");
+        assert!(!seen.contains(&never), "never claimed: nothing to recover");
+
+        // The settle is found to have landed: the release goes forward and the
+        // order leaves this view for the re-drive's.
+        assert!(super::mark_release_settled(&pool, handed).await.unwrap());
+        let (status, marker) = status_and_marker(&pool, handed).await;
+        assert_eq!(status, "settled-hold-invoice");
+        assert!(marker.is_some());
+        assert!(!found(pool.clone()).await.contains(&handed));
+    }
+
+    #[tokio::test]
+    async fn an_unsettled_claim_goes_back_where_it_came_from() {
+        let pool = setup_orders_db().await.unwrap();
+        let disputed = uuid::Uuid::new_v4();
+        let fresh = uuid::Uuid::new_v4();
+        let legacy = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, disputed, Some(3600), Some("dispute")).await;
+        insert_unmarked_claim(&pool, fresh, Some(5), Some("fiat-sent")).await;
+        insert_unmarked_claim(&pool, legacy, None, None).await;
+
+        assert!(super::hand_back_release_claim(&pool, disputed, 600)
+            .await
+            .unwrap());
+        assert_eq!(status_and_marker(&pool, disputed).await.0, "dispute");
+        assert!(
+            !super::hand_back_release_claim(&pool, fresh, 600)
+                .await
+                .unwrap(),
+            "inside the grace"
+        );
+        assert!(
+            !super::hand_back_release_claim(&pool, legacy, 600)
+                .await
+                .unwrap(),
+            "no status to return to"
+        );
+        assert_eq!(
+            status_and_marker(&pool, legacy).await.0,
+            "settled-hold-invoice"
+        );
+
+        // A marked row is never handed back.
+        let settled = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, settled, Some(3600), Some("fiat-sent")).await;
+        super::stamp_hold_settled(&pool, settled).await.unwrap();
+        assert!(!super::hand_back_release_claim(&pool, settled, 600)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_settle_that_lands_after_the_hand_back_takes_the_release_forward() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, id, Some(3600), Some("fiat-sent")).await;
+        assert!(super::hand_back_release_claim(&pool, id, 600)
+            .await
+            .unwrap());
+        assert_eq!(status_and_marker(&pool, id).await.0, "fiat-sent");
+
+        // The release's own settle returns now: the escrow is settled.
+        assert!(super::mark_release_settled(&pool, id).await.unwrap());
+        let (status, marker) = status_and_marker(&pool, id).await;
+        assert_eq!(status, "settled-hold-invoice");
+        assert!(marker.is_some());
+
+        // An order that never had a release claim is not pulled forward.
+        let unclaimed = uuid::Uuid::new_v4();
+        insert_settled_order(&pool, unclaimed, "fiat-sent").await;
+        assert!(!super::mark_release_settled(&pool, unclaimed).await.unwrap());
+        // Nor is one that left the release path.
+        let canceled = uuid::Uuid::new_v4();
+        insert_unmarked_claim(&pool, canceled, Some(3600), Some("dispute")).await;
+        sqlx::query("UPDATE orders SET status = 'canceled-by-admin' WHERE id = ?")
+            .bind(canceled)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(!super::mark_release_settled(&pool, canceled).await.unwrap());
     }
 
     async fn insert_inflight_order(

@@ -1199,7 +1199,8 @@ pub(crate) async fn try_claim_order_for_dev_fee(
     let result = sqlx::query(
         "UPDATE orders SET dev_fee_payment_hash = ?
          WHERE id = ?
-           AND (status = 'settled-hold-invoice' OR status = 'success')
+           AND ((status = 'settled-hold-invoice' AND hold_settled_at IS NOT NULL)
+                OR status = 'success')
            AND dev_fee > 0
            AND dev_fee_paid = 0
            AND (dev_fee_payment_hash IS NULL OR dev_fee_payment_hash = '')
@@ -1490,6 +1491,12 @@ mod tests {
         .execute(&pool)
         .await
         .expect("Failed to apply dev fee retry backoff migration");
+        sqlx::query(include_str!(
+            "../../migrations/20261015120300_order_hold_settled_at.sql"
+        ))
+        .execute(&pool)
+        .await
+        .expect("Failed to apply hold_settled_at migration");
 
         pool
     }
@@ -1506,8 +1513,8 @@ mod tests {
             r#"
             INSERT INTO orders (id, kind, event_id, status, premium, payment_method,
                                 amount, fiat_code, fiat_amount, created_at, expires_at,
-                                dev_fee, dev_fee_paid, dev_fee_payment_hash)
-            VALUES (?, 'sell', 'evt1', ?, 0, 'cash', 1000, 'USD', 100, 0, 0, ?, ?, ?)
+                                dev_fee, dev_fee_paid, dev_fee_payment_hash, hold_settled_at)
+            VALUES (?, 'sell', 'evt1', ?, 0, 'cash', 1000, 'USD', 100, 0, 0, ?, ?, ?, 1)
             "#,
         )
         .bind(id)

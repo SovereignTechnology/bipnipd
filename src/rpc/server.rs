@@ -20,7 +20,56 @@ pub struct RpcServer {
     port: u16,
 }
 
+// Drop-when: MostroP2P/mostro#900 (upstream makes an RPC credential mandatory)
+/// Why the daemon must not start with these RPC settings, if it must not.
+///
+/// `[rpc].enabled = true` with no `auth_token` leaves the admin surface
+/// (settle/cancel/dispute/solver RPCs) reachable by whoever can open the
+/// port. That is only ever a mistake, so the daemon refuses to boot rather
+/// than serve it. A blank token counts as none (an empty bearer would match
+/// it), and a token shorter than [`MIN_AUTH_TOKEN_LEN`] bytes is refused too.
+pub fn refusal_reason(enabled: bool, token: Option<&str>) -> Option<String> {
+    if !enabled {
+        return None;
+    }
+    match token.map(str::trim) {
+        None | Some("") => Some(
+            "[rpc].enabled = true but [rpc].auth_token is not set: the admin RPC would be \
+             reachable by any local process (or anyone who can reach the port) to settle, \
+             cancel and reassign disputes. Set [rpc].auth_token (generate one with \
+             `openssl rand -hex 32`) and restart, or set [rpc].enabled = false."
+                .to_string(),
+        ),
+        Some(t) if t.len() < MIN_AUTH_TOKEN_LEN => Some(format!(
+            "[rpc].auth_token is shorter than {MIN_AUTH_TOKEN_LEN} bytes. Generate one with \
+             `openssl rand -hex 32` and restart."
+        )),
+        // Callers send the token without the spaces, and the service compares it
+        // as configured: a padded token could never match. Refuse it here.
+        Some(t) if token.is_some_and(|raw| raw.len() != t.len()) => Some(
+            "[rpc].auth_token has spaces or line breaks around it; remove them and restart."
+                .to_string(),
+        ),
+        Some(_) => None,
+    }
+}
+
+/// Shortest `[rpc].auth_token` the daemon accepts, in bytes (after trimming).
+pub const MIN_AUTH_TOKEN_LEN: usize = 32;
+
 impl RpcServer {
+    /// Why the daemon must not start, if it must not. Call before spawning the server.
+    pub fn startup_refusal() -> Option<String> {
+        let rpc = Settings::get_rpc();
+        use secrecy::ExposeSecret;
+        refusal_reason(
+            rpc.enabled,
+            rpc.auth_token
+                .as_ref()
+                .map(|t| -> &str { t.expose_secret() }),
+        )
+    }
+
     /// Create a new RPC server instance
     pub fn new() -> Self {
         let rpc_config = Settings::get_rpc();
@@ -89,6 +138,46 @@ impl Default for RpcServer {
 mod tests {
     use super::*;
     use crate::config::types::RpcSettings;
+
+    #[test]
+    fn startup_refusal_when_enabled_without_token() {
+        let strong = "0123456789abcdef0123456789abcdef";
+        assert_eq!(refusal_reason(false, None), None);
+        assert_eq!(refusal_reason(false, Some(strong)), None);
+        assert_eq!(refusal_reason(false, Some("")), None);
+        assert_eq!(refusal_reason(true, Some(strong)), None);
+        assert!(refusal_reason(true, None).is_some());
+    }
+
+    /// AUD-02: an empty token passed `is_some()`, and an empty bearer then
+    /// matched it.
+    #[test]
+    fn startup_refusal_for_a_blank_or_short_token() {
+        assert!(refusal_reason(true, Some("")).is_some());
+        assert!(refusal_reason(true, Some("   ")).is_some());
+        assert!(refusal_reason(true, Some("short-token")).is_some());
+        assert!(
+            refusal_reason(true, Some("<run: openssl rand -hex 32>")).is_some(),
+            "the template's placeholder is not a token"
+        );
+        let padded = format!("  {}  ", "x".repeat(MIN_AUTH_TOKEN_LEN - 1));
+        assert!(
+            refusal_reason(true, Some(&padded)).is_some(),
+            "length after trim"
+        );
+        let strong = "0123456789abcdef0123456789abcdef";
+        assert!(refusal_reason(true, Some(strong)).is_none());
+        for padded in [
+            format!(" {strong}"),
+            format!("{strong}\n"),
+            format!("\t{strong} "),
+        ] {
+            assert!(
+                refusal_reason(true, Some(&padded)).is_some(),
+                "a padded token never matches what callers send: {padded:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_rpc_settings_default() {

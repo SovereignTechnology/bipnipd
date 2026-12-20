@@ -704,6 +704,31 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     Ok(ReleaseBondOutcome::Released)
 }
 
+/// Upper bound on one hold-invoice cancel (connect included). The LND
+/// client has no deadline of its own, so an LND that accepts the
+/// connection and never answers would otherwise hold the caller (the
+/// scheduler's re-drive loop among them) indefinitely.
+const LND_CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run one cancel under `limit`. Only the LND call is bounded, never the
+/// whole release: an elapsed limit comes back as an ordinary error, which
+/// [`classify_cancel_error`] reads as transient, so
+/// [`release_bond_if_state_with`] restores the bond row for a retry
+/// instead of leaving it `Released` with the HTLC still held. If LND did
+/// act on the request after all, the retry sees "already canceled".
+async fn bounded_cancel<F>(cancel: F, limit: std::time::Duration) -> Result<(), MostroError>
+where
+    F: Future<Output = Result<(), MostroError>>,
+{
+    match tokio::time::timeout(limit, cancel).await {
+        Ok(result) => result,
+        Err(_) => Err(MostroInternalErr(ServiceError::LnNodeError(format!(
+            "cancel_hold_invoice gave no answer within {}s",
+            limit.as_secs()
+        )))),
+    }
+}
+
 /// [`CancelLightning`] that opens the LND connection on first use, so
 /// callers only connect when a hold invoice actually needs cancelling
 /// (hashless bonds and CAS misses never touch LND).
@@ -724,13 +749,16 @@ impl CancelLightning for LazyLndCancel {
         &'a mut self,
         hash: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<(), MostroError>> + Send + 'a>> {
-        Box::pin(async move {
-            self.connector()
-                .await?
-                .cancel_hold_invoice(hash)
-                .await
-                .map(|_| ())
-        })
+        Box::pin(bounded_cancel(
+            async move {
+                self.connector()
+                    .await?
+                    .cancel_hold_invoice(hash)
+                    .await
+                    .map(|_| ())
+            },
+            LND_CANCEL_TIMEOUT,
+        ))
     }
 
     fn lookup_invoice_state<'a>(
@@ -2197,6 +2225,23 @@ mod tests {
     use crate::lightning::lookup_invoice_error;
     use fedimint_tonic_lnd::tonic::Status as Status_;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    /// A cancel that LND never answers ends as a transient error, so the
+    /// release path restores the bond for a retry instead of waiting.
+    #[tokio::test]
+    async fn a_cancel_with_no_answer_ends_as_a_transient_error() {
+        let stalled = std::future::pending::<Result<(), MostroError>>();
+        let err = bounded_cancel(stalled, std::time::Duration::from_millis(20))
+            .await
+            .expect_err("a stalled cancel must not succeed");
+        assert_eq!(classify_cancel_error(&err), CancelOutcome::Transient);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_cancel_passes_through_the_bound() {
+        let answered = async { Ok::<(), MostroError>(()) };
+        assert!(bounded_cancel(answered, LND_CANCEL_TIMEOUT).await.is_ok());
+    }
 
     /// #990: the taker's bond invoice must stop being payable when the
     /// window the info event advertises closes, not after LND's 24 h

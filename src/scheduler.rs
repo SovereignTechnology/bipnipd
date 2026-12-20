@@ -418,9 +418,224 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                     }
                 }
             }
+
+            // Stranded escrow: the settle landed but the buyer payout was
+            // never claimed (process died between the two). Re-drive those
+            // too; the payout claim CAS makes a duplicate dispatch harmless.
+            // Grace window keeps us from racing a release in flight.
+            const STRANDED_GRACE_SECS: i64 = 120;
+            match crate::db::find_stranded_settled_unpaid(ctx.pool(), STRANDED_GRACE_SECS).await {
+                Ok(stranded) => {
+                    for order in stranded {
+                        if order.payment_attempts < retries_number {
+                            info!(
+                                "order {}: re-driving stranded buyer payout (settled, unpaid)",
+                                order.id
+                            );
+                            // The release may have died before it released the
+                            // taker bonds; do what it would have (only bonds still
+                            // active are touched, so a second pass is a no-op).
+                            // Not for a disputed order: a solver's settle may have
+                            // died before it applied its bond directive, and a
+                            // refund here would take a slash it ordered away.
+                            if redrive_may_release_taker_bonds(ctx.pool(), order.id).await {
+                                crate::app::bond::release_taker_bonds_for_order_or_warn(
+                                    ctx.pool(),
+                                    order.id,
+                                    "stranded_redrive",
+                                )
+                                .await;
+                            }
+                            if let Err(e) = do_payment(&ctx, order.clone(), None).await {
+                                error!("{e}");
+                            }
+                        }
+                    }
+                }
+                Err(e) => error!("failed to query stranded settled orders: {e}"),
+            }
+
+            // Release claims with no settled marker (AUD-04): the fork claims
+            // before it settles, so these may hold an escrow that was never
+            // settled. Nothing pays out of them (the payout claim requires
+            // the marker); LND decides what happens to each.
+            resolve_unmarked_release_claims(&ctx).await;
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
         }
     });
+}
+
+/// Whether the stranded-payout re-drive may release an order's taker bonds.
+/// Only for an order that never had a dispute: a disputed order's bonds are
+/// the solver's to resolve, and an AdminSettle that died between its settle
+/// and its bond directive would otherwise see a slash it ordered refunded.
+/// Those bonds stay `Locked` (LND's CLTV expiry is the backstop), as before
+/// the re-drive released anything. A lookup that fails releases nothing.
+async fn redrive_may_release_taker_bonds(pool: &sqlx::SqlitePool, order_id: uuid::Uuid) -> bool {
+    match sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM disputes WHERE order_id = ?)")
+        .bind(order_id)
+        .fetch_one(pool)
+        .await
+    {
+        Ok(0) => true,
+        Ok(_) => {
+            info!("order {order_id}: disputed; stranded re-drive leaves its taker bonds to the solver's resolution");
+            false
+        }
+        Err(e) => {
+            error!("order {order_id}: dispute lookup failed, taker bonds left as they are: {e}");
+            false
+        }
+    }
+}
+
+/// How old a release claim with no settled marker must be before the
+/// scheduler looks its hold invoice up. The release's settle call has no
+/// deadline, so this cannot prove the release is gone; it keeps the lookup off
+/// the normal path, and [`crate::db::mark_release_settled`] takes a claim
+/// forward again if a settle lands after a hand-back.
+pub(crate) const UNMARKED_CLAIM_GRACE_SECS: i64 = 600;
+
+/// What to do with a release claim that has no settled marker, given the
+/// state of its hold invoice at LND.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnmarkedClaimStep {
+    /// Settled: write the marker; the normal re-drive pays the buyer.
+    StampSettled,
+    /// Still held: the release never settled it. Hand the claim back.
+    HandBack,
+    /// Cancelled, missing or never paid: no escrow to pay from. Alert only.
+    Alert,
+    /// A claim already handed back whose settle LND now reports: the escrow
+    /// was released after all. Take the release forward; the re-drive pays.
+    TakeForward,
+    /// A claim already handed back, not settled at LND: nothing to do.
+    Leave,
+}
+
+pub(crate) fn unmarked_claim_step(
+    state: Option<fedimint_tonic_lnd::lnrpc::invoice::InvoiceState>,
+    handed_back: bool,
+) -> UnmarkedClaimStep {
+    use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
+    match (handed_back, state) {
+        (false, Some(InvoiceState::Settled)) => UnmarkedClaimStep::StampSettled,
+        (false, Some(InvoiceState::Accepted)) => UnmarkedClaimStep::HandBack,
+        (false, Some(InvoiceState::Canceled) | Some(InvoiceState::Open) | None) => {
+            UnmarkedClaimStep::Alert
+        }
+        (true, Some(InvoiceState::Settled)) => UnmarkedClaimStep::TakeForward,
+        (true, _) => UnmarkedClaimStep::Leave,
+    }
+}
+
+async fn resolve_unmarked_release_claims(ctx: &AppContext) {
+    let claims = match crate::db::find_unmarked_release_claims(
+        ctx.pool(),
+        UNMARKED_CLAIM_GRACE_SECS,
+    )
+    .await
+    {
+        Ok(claims) => claims,
+        Err(e) => {
+            error!("failed to query unmarked release claims: {e}");
+            return;
+        }
+    };
+    if claims.is_empty() {
+        return;
+    }
+    let mut ln = match LndConnector::new().await {
+        Ok(ln) => ln,
+        Err(e) => {
+            warn!("unmarked release claims: LND not reachable, retrying next tick: {e}");
+            return;
+        }
+    };
+    for order in claims {
+        let Some(hash) = order.hash.as_deref() else {
+            error!(
+                "order {}: release claimed with no hold invoice hash and no settled marker; needs an operator",
+                order.id
+            );
+            continue;
+        };
+        let state = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ln.lookup_invoice_state(hash),
+        )
+        .await
+        {
+            Ok(Ok(state)) => state,
+            Ok(Err(e)) => {
+                warn!(
+                    "order {}: hold invoice lookup failed, retrying next tick: {e}",
+                    order.id
+                );
+                continue;
+            }
+            Err(_) => {
+                warn!(
+                    "order {}: hold invoice lookup timed out, retrying next tick",
+                    order.id
+                );
+                continue;
+            }
+        };
+        let handed_back = order.status != Status::SettledHoldInvoice.to_string();
+        match unmarked_claim_step(state, handed_back) {
+            UnmarkedClaimStep::StampSettled => {
+                match crate::db::stamp_hold_settled(ctx.pool(), order.id).await {
+                    Ok(true) => info!(
+                        "order {}: hold invoice settled at LND; marker written, payout follows",
+                        order.id
+                    ),
+                    Ok(false) => info!(
+                        "order {}: settled marker not written: the row changed since it was read (another writer may already have recorded the settlement)",
+                        order.id
+                    ),
+                    Err(e) => error!("order {}: could not write the settled marker: {e}", order.id),
+                }
+            }
+            UnmarkedClaimStep::HandBack => {
+                match crate::db::hand_back_release_claim(
+                    ctx.pool(),
+                    order.id,
+                    UNMARKED_CLAIM_GRACE_SECS,
+                )
+                .await
+                {
+                    Ok(true) => error!(
+                        "order {}: release claimed but the hold invoice was never settled; claim handed back, the seller can release again",
+                        order.id
+                    ),
+                    Ok(false) => error!(
+                        "order {}: release claimed, hold invoice still held, and the claim cannot be handed back; needs an operator",
+                        order.id
+                    ),
+                    Err(e) => error!("order {}: could not hand the release claim back: {e}", order.id),
+                }
+            }
+            UnmarkedClaimStep::Alert => error!(
+                "order {}: release claimed but LND reports the hold invoice as {state:?}; no payout, needs an operator",
+                order.id
+            ),
+            UnmarkedClaimStep::TakeForward => {
+                match crate::db::mark_release_settled(ctx.pool(), order.id).await {
+                    Ok(true) => error!(
+                        "order {}: a handed-back release settled at LND after all; release taken forward, payout follows",
+                        order.id
+                    ),
+                    Ok(false) => error!(
+                        "order {}: a handed-back release settled at LND but the order has moved on; needs an operator",
+                        order.id
+                    ),
+                    Err(e) => error!("order {}: could not take the release forward: {e}", order.id),
+                }
+            }
+            UnmarkedClaimStep::Leave => {}
+        }
+    }
 }
 
 /// Floor of the payout-reconcile grace window, in seconds.
@@ -1909,6 +2124,43 @@ async fn job_process_bond_payouts(ctx: AppContext) {
 mod tests {
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+
+    #[test]
+    fn an_unmarked_claim_follows_what_lnd_says() {
+        use fedimint_tonic_lnd::lnrpc::invoice::InvoiceState;
+        assert_eq!(
+            unmarked_claim_step(Some(InvoiceState::Settled), false),
+            UnmarkedClaimStep::StampSettled
+        );
+        assert_eq!(
+            unmarked_claim_step(Some(InvoiceState::Accepted), false),
+            UnmarkedClaimStep::HandBack
+        );
+        for state in [Some(InvoiceState::Canceled), Some(InvoiceState::Open), None] {
+            assert_eq!(
+                unmarked_claim_step(state, false),
+                UnmarkedClaimStep::Alert,
+                "{state:?}"
+            );
+        }
+        // Handed back: only a settle LND reports moves it, and forward.
+        assert_eq!(
+            unmarked_claim_step(Some(InvoiceState::Settled), true),
+            UnmarkedClaimStep::TakeForward
+        );
+        for state in [
+            Some(InvoiceState::Accepted),
+            Some(InvoiceState::Canceled),
+            Some(InvoiceState::Open),
+            None,
+        ] {
+            assert_eq!(
+                unmarked_claim_step(state, true),
+                UnmarkedClaimStep::Leave,
+                "{state:?}"
+            );
+        }
+    }
     use crate::config::MOSTRO_CONFIG;
     use uuid::Uuid;
 
@@ -3233,6 +3485,28 @@ mod tests {
             .expect("must not wait for the interval")
             .unwrap();
         assert_eq!(reason, InfoWake::MaintenanceChanged);
+    }
+
+    #[tokio::test]
+    async fn the_redrive_leaves_a_disputed_orders_taker_bonds_alone() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let plain = uuid::Uuid::new_v4();
+        let disputed = uuid::Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO disputes (id, order_id, status, order_previous_status, created_at) \
+             VALUES (?, ?, 'settled', 'dispute', 0)",
+        )
+        .bind(uuid::Uuid::new_v4())
+        .bind(disputed)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(redrive_may_release_taker_bonds(&pool, plain).await);
+        assert!(!redrive_may_release_taker_bonds(&pool, disputed).await);
+        pool.close().await;
+        // A lookup that cannot run releases nothing.
+        assert!(!redrive_may_release_taker_bonds(&pool, plain).await);
     }
 
     #[tokio::test]

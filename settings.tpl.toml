@@ -118,6 +118,9 @@ user_rates_sent_interval_seconds = 3600
 # Relay list event time interval
 publish_relays_interval = 60
 # Requested POW
+# Default 0 keeps private deployments cheap. For a PUBLIC instance set
+# pow = 8 and pow_first_contact = 16 so flooding the order book from fresh
+# keys is not free; lower values let a bot fill the DB with orders.
 pow = 0
 # Anti-spam gate (docs/TRANSPORT_V2_SPEC.md §6 Phase 2). Proof-of-work (leading-zero bits) demanded of a *first-contact*
 # event — one whose visible sender (trade key) is not part of an active
@@ -186,13 +189,13 @@ listen_address = "127.0.0.1"
 port = 50051
 # Duration in seconds after which inactive rate-limiter entries are evicted
 # rate_limiter_stale_duration = 3600
-# Optional shared secret for the mutating admin RPCs (CancelOrder, SettleOrder,
-# AddSolver, TakeDispute, SetMaintenanceMode, RevokeReputationImports,
-# RebindReputationExport).
-# Clients send it as gRPC metadata `authorization: Bearer <token>`. Set it
-# whenever the port is reachable through a tunnel, sidecar or non-loopback
-# bind.
-# auth_token = ""
+# REQUIRED when enabled = true: the daemon refuses to start without it.
+# Shared secret for every RPC (mutating and read-only alike). Clients send it
+# as gRPC metadata `authorization: Bearer <token>`. All RPCs are additionally
+# loopback-only; reach the port through a tunnel or sidecar, never bind it
+# outside localhost without one.
+# At least 32 bytes; generate one with `openssl rand -hex 32`.
+# auth_token = "<run: openssl rand -hex 32>"
 
 # Health monitoring (docs/HEALTH.md). Absent section ≡ these defaults.
 [health]
@@ -353,7 +356,9 @@ lnd_resynced_clear_after = 300
 # slash_on_waiting_timeout = false
 # # Fraction of a slashed bond that the node retains (the rest goes to the
 # # winning counterparty). Funds solver compensation for dispute work.
-# slash_node_share_pct = 0.5
+# # Default is 0.0 (everything goes to the winning counterparty); set > 0
+# # only if you want the operator to share in slashes and can defend that.
+# slash_node_share_pct = 0.0
 # payout_invoice_window_seconds = 300
 # payout_max_retries = 5
 # # Days the winner has to claim their share by submitting a bolt11; after
