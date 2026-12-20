@@ -2528,9 +2528,10 @@ is free. `slash_node_share_pct` is the knob that decides what fraction
 that is. bipnip defaults to **0.0**: no node share is taken at slash
 time, and the whole slash is owed to the wronged counterparty, so the
 operator is not a direct beneficiary of the arbitration it runs. One
-exception: if the counterparty never claims the payout within the claim
-window, the bond is forfeited and the node keeps the full amount
-(the forfeit path in `src/app/bond/payout.rs`). (Upstream Mostro defaults
+exception: if no payout invoice is held when the claim window ends (the
+counterparty never sent one, or a payment to the one it sent failed and
+no replacement came in time), the bond is forfeited and the node keeps
+the full amount (the forfeit path in `src/app/bond/payout.rs`). (Upstream Mostro defaults
 to 0.5.) Operators opt into a node share explicitly:
 
 - `0.0` — the default, "winner takes all". Solver compensation is
