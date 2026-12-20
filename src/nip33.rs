@@ -778,10 +778,13 @@ fn build_info_tags(
 
 /// bipnip: the liquidity protocol revision this daemon speaks, advertised in
 /// the `liquidity_revision` tag of the info event. Revision 1 answers a
-/// `lease-offer`, `ring-offer` or `take-ring-slot` sent again with what its
-/// first copy made (the same order or seat; #20, #21), so an agent may send
-/// one again when it had no answer. An agent sends none of them again to an
-/// instance whose info event omits the tag (bipnip #115). Raise it with any
+/// `lease-offer`, `ring-offer` or `take-ring-slot` sent again unchanged, from
+/// the same identity and trade key, with what its first copy made: the same
+/// order (an offer carries a `request_id` for this, #20, #21) or the same
+/// seat. An offer with no `request_id` is a new offer each time. So an agent
+/// that sends its offers with a request id may send one again when it had no
+/// answer. An agent sends none of them again to an instance whose info event
+/// omits the tag (bipnip #115). Raise it with any
 /// change to `docs/nips/liquidity-*.md` in the bipnip repo that an agent must
 /// know about before it talks to an instance.
 pub const LIQUIDITY_REVISION: u32 = 1;
