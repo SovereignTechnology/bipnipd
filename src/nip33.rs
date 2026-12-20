@@ -763,6 +763,7 @@ fn build_info_tags(
     ];
 
     tags_vec.extend(escrow_tags(escrow, ln_settings));
+    tags_vec.extend(liquidity_tags(escrow));
     tags_vec.extend(bond_policy_tags(bond_settings));
     tags_vec.extend(serbero_tags(mostro_settings));
     tags_vec.extend(reputation_import_tags(reputation_import));
@@ -784,6 +785,19 @@ fn build_info_tags(
 /// change to `docs/nips/liquidity-*.md` in the bipnip repo that an agent must
 /// know about before it talks to an instance.
 pub const LIQUIDITY_REVISION: u32 = 1;
+
+/// bipnip: the `liquidity_revision` tag of the info event. Only a Lightning
+/// node takes lease and ring actions; a Cashu node refuses them all, so it
+/// advertises no revision.
+fn liquidity_tags(escrow: InfoEscrow<'_>) -> Vec<Tag> {
+    match escrow {
+        InfoEscrow::Lightning(_) => vec![Tag::custom(
+            "liquidity_revision",
+            vec![LIQUIDITY_REVISION.to_string()],
+        )],
+        InfoEscrow::Cashu(_) => Vec::new(),
+    }
+}
 
 /// The escrow block of the info event. `escrow_mode` is always emitted so
 /// clients can tell the backend apart before starting a trade; daemons that
