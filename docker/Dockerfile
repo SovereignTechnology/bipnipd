@@ -41,8 +41,11 @@ RUN cargo build --release
 # Production stage
 FROM debian:bookworm-slim
 
-# Install dependencies
-RUN apt-get update && apt-get install -y --reinstall ca-certificates
+# Install dependencies: only the CA bundle, without recommended extras, and
+# no apt lists left in the layer
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends --reinstall ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
 # Add a non-root user
 RUN useradd -m mostrouser
