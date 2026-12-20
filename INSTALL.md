@@ -252,6 +252,7 @@ In few minutes you should see a nostr event with Mostro settings:
       ["lnd_uris", "your-lnd-node-pubkey@your-host:9735"],
       ["invoice_expiration_window", "3600"],
       ["hold_invoice_expiration_window", "300"],
+      ["liquidity_revision", "1"],
       ["bond_enabled", "false"],
       ["maintenance_mode", "false"]
     ],

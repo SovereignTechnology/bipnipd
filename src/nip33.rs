@@ -763,6 +763,7 @@ fn build_info_tags(
     ];
 
     tags_vec.extend(escrow_tags(escrow, ln_settings));
+    tags_vec.extend(liquidity_tags(escrow));
     tags_vec.extend(bond_policy_tags(bond_settings));
     tags_vec.extend(serbero_tags(mostro_settings));
     tags_vec.extend(reputation_import_tags(reputation_import));
@@ -773,6 +774,32 @@ fn build_info_tags(
     ));
 
     Tags::from_list(tags_vec)
+}
+
+/// bipnip: the liquidity protocol revision this daemon speaks, advertised in
+/// the `liquidity_revision` tag of the info event. Revision 1 answers a
+/// `lease-offer`, `ring-offer` or `take-ring-slot` sent again unchanged, from
+/// the same identity and trade key, with what its first copy made: the same
+/// order (an offer carries a `request_id` for this, #20, #21) or the same
+/// seat. An offer with no `request_id` is a new offer each time. So an agent
+/// that sends its offers with a request id may send one again when it had no
+/// answer. An agent sends none of them again to an instance whose info event
+/// omits the tag (bipnip #115). Raise it with any
+/// change to `docs/nips/liquidity-*.md` in the bipnip repo that an agent must
+/// know about before it talks to an instance.
+pub const LIQUIDITY_REVISION: u32 = 1;
+
+/// bipnip: the `liquidity_revision` tag of the info event. Only a Lightning
+/// node takes lease and ring actions; a Cashu node refuses them all, so it
+/// advertises no revision.
+fn liquidity_tags(escrow: InfoEscrow<'_>) -> Vec<Tag> {
+    match escrow {
+        InfoEscrow::Lightning(_) => vec![Tag::custom(
+            "liquidity_revision",
+            vec![LIQUIDITY_REVISION.to_string()],
+        )],
+        InfoEscrow::Cashu(_) => Vec::new(),
+    }
 }
 
 /// The escrow block of the info event. `escrow_mode` is always emitted so
@@ -1475,6 +1502,50 @@ mod tests {
         );
 
         assert_eq!(get_tag_value(&tags, "serbero"), Some(serbero.to_hex()));
+    }
+
+    /// bipnip: an agent sends a `lease-offer`, `ring-offer` or `take-ring-slot`
+    /// again only to an instance whose info event carries the liquidity
+    /// revision that answers a repeat with what its first copy made (bipnip
+    /// #115). This daemon does (#20, #21), so a Lightning node says so.
+    #[test]
+    fn lightning_info_event_advertises_the_liquidity_revision() {
+        let settings = test_settings();
+
+        let tags = super::build_info_tags(
+            &settings.mostro,
+            &settings.lightning,
+            settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
+            super::InfoEscrow::Lightning(&make_ln_status()),
+            false,
+        );
+
+        assert_eq!(
+            get_tag_value(&tags, "liquidity_revision"),
+            Some(super::LIQUIDITY_REVISION.to_string())
+        );
+        assert_eq!(super::LIQUIDITY_REVISION, 1);
+    }
+
+    /// A Cashu node refuses every lease and ring action, so it advertises no
+    /// liquidity revision, and no agent sends it anything again.
+    #[test]
+    fn cashu_info_event_advertises_no_liquidity_revision() {
+        let settings = test_settings();
+
+        let tags = super::build_info_tags(
+            &settings.mostro,
+            &settings.lightning,
+            settings.anti_abuse_bond.as_ref(),
+            None,
+            None,
+            super::InfoEscrow::Cashu(&make_cashu_settings()),
+            false,
+        );
+
+        assert_eq!(get_tag_value(&tags, "liquidity_revision"), None);
     }
 
     fn trust_list(entries: &[(&str, Vec<String>)]) -> ReputationImportSettings {
