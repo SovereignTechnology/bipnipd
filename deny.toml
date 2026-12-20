@@ -1,0 +1,34 @@
+# Advisory gate for the lockfile: `cargo deny check advisories`.
+# Only [advisories] is configured. Every ignore below carries a one-line reason and the date it was checked;
+# re-check each one when the crate that pulls it in is bumped.
+
+[advisories]
+yanked = "deny"
+unsound = "all"
+unmaintained = "all"
+ignore = [
+    # 2026-12-20: chrono has no maintained release (RUSTSEC-2026-0543 lists no patched version; unmaintained only,
+    # no vulnerability). mostrod, mostro-core (bipnip-core) and sqlx's `chrono` feature all use it; moving to jiff or
+    # time is a refactor across those three, tracked apart from this lockfile update.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no patched release; used by mostrod, mostro-core and sqlx" },
+    # 2026-12-20: paste is a build-time proc macro that cdk-common requires (^1.0.15 in every cdk 0.17 and 0.18 release).
+    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained, build-time proc macro via cdk-common; no cdk release drops it" },
+    # 2026-12-20: rustls-pemfile 1.x reads the operator's LND tls.cert in fedimint-tonic-lnd (lib.rs, `certs()`).
+    # 0.4.0 is its latest release and every release requires rustls-pemfile ^1. Unmaintained only, no vulnerability.
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile 1 via fedimint-tonic-lnd 0.4.0 (latest); parses the local LND cert only" },
+    # 2026-12-20: heapless 0.8.0 reaches us only through faster-hex 0.10.0 (nostr 0.45's hex encoding, built without
+    # its `alloc` feature), whose src/encode.rs uses only `heapless::Vec::new`/`resize` and `String::from_utf8`:
+    # never an IntoIter, Deque, HistoryBuf, IndexMap, Spsc, sorted list or pool, which is every API the nine
+    # advisories of 2026-11-18 name. The fix is heapless 0.9.4, which needs faster-hex >= 2.0, and faster-hex 1.0
+    # and 2.x declare Rust 1.95 while rust-toolchain.toml pins 1.94.0. Drop these when the toolchain moves to 1.95
+    # and faster-hex can follow.
+    { id = "RUSTSEC-2026-0574", reason = "heapless 0.8 via faster-hex: sorted_linked_list::FindMutView not used" },
+    { id = "RUSTSEC-2026-0575", reason = "heapless 0.8 via faster-hex: spsc::Spsc not used" },
+    { id = "RUSTSEC-2026-0576", reason = "heapless 0.8 via faster-hex: IndexMap not used" },
+    { id = "RUSTSEC-2026-0577", reason = "heapless 0.8 via faster-hex: only Vec::new/resize/String::from_utf8 used, no IntoIter, Deque, HistoryBuf or IndexMap" },
+    { id = "RUSTSEC-2026-0578", reason = "heapless 0.8 via faster-hex: SortedLinkedList not used" },
+    { id = "RUSTSEC-2026-0579", reason = "heapless 0.8 via faster-hex: Deque not used" },
+    { id = "RUSTSEC-2026-0580", reason = "heapless 0.8 via faster-hex: pool (treiber stack) not used" },
+    { id = "RUSTSEC-2026-0581", reason = "heapless 0.8 via faster-hex: Deque not used" },
+    { id = "RUSTSEC-2026-0582", reason = "heapless 0.8 via faster-hex: IndexMap not used" },
+]
