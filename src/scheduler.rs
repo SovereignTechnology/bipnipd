@@ -590,7 +590,10 @@ async fn resolve_unmarked_release_claims(ctx: &AppContext) {
                         "order {}: hold invoice settled at LND; marker written, payout follows",
                         order.id
                     ),
-                    Ok(false) => {}
+                    Ok(false) => info!(
+                        "order {}: settled marker not written: the row changed since it was read (another writer may already have recorded the settlement)",
+                        order.id
+                    ),
                     Err(e) => error!("order {}: could not write the settled marker: {e}", order.id),
                 }
             }
