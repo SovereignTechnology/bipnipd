@@ -731,6 +731,17 @@ pub async fn find_dispute_by_order_id(
     Ok(dispute)
 }
 
+pub async fn find_optional_dispute_by_order_id(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<Dispute>, MostroError> {
+    sqlx::query_as::<_, Dispute>("SELECT * FROM disputes WHERE order_id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 pub async fn update_order_to_initial_state(
     pool: &SqlitePool,
     order_id: Uuid,
@@ -947,13 +958,19 @@ pub async fn cas_promote_taker_context(
 /// master key and trade index are written, selected by order kind exactly
 /// as `cas_promote_taker_context` does.
 ///
-/// The `WHERE` guard always covers the pre-trade statuses
-/// (`pending` / `waiting-taker-bond`). `allow_waiting_buyer_invoice`
-/// adds that status for the one caller that legitimately arrives from
-/// it: `show_hold_invoice` when driven by `add_invoice`. Take paths
-/// (`take_sell`, `take_buy`, the bond resume) must pass `false`, so a
-/// stale take can never overwrite an already-committed one even if a
-/// future change lets two take handlers overlap.
+/// The `WHERE` guard depends on the caller, selected by
+/// `from_waiting_buyer_invoice`:
+///
+/// - `false` — take paths (`take_sell`, `take_buy`, the bond resume): the
+///   pre-trade statuses (`pending` / `waiting-taker-bond`) only, so a stale
+///   take can never overwrite an already-committed one even if a future
+///   change lets two take handlers overlap.
+/// - `true` — `show_hold_invoice` driven by `add_invoice`: exactly
+///   `waiting-buyer-invoice` with the same buyer. The pre-trade statuses
+///   are *not* accepted here: the waiting-state timeout job republishes a
+///   sell order to `pending` and strips its taker, and a buyer snapshot
+///   taken before that must lose rather than hand the order back to the
+///   taker the timeout just removed.
 ///
 /// Returns `false` when the order moved on meanwhile (e.g. a maker
 /// cancel committed while the hold invoice was being created at LND) —
@@ -962,12 +979,14 @@ pub async fn cas_promote_taker_context(
 pub async fn cas_complete_pretrade_take(
     pool: &SqlitePool,
     order: &Order,
-    allow_waiting_buyer_invoice: bool,
+    from_waiting_buyer_invoice: bool,
 ) -> Result<bool, MostroError> {
-    let extra_status = if allow_waiting_buyer_invoice {
-        ", 'waiting-buyer-invoice'"
+    // `?4` is the snapshot's buyer: for the buyer-invoice caller it is the
+    // buyer who sent the invoice, so the row must still name them.
+    let status_guard = if from_waiting_buyer_invoice {
+        "status = 'waiting-buyer-invoice' AND buyer_pubkey = ?4".to_string()
     } else {
-        ""
+        format!("status IN ({PRETRADE_STATUSES})")
     };
     // Only the taker side, selected by kind — same rule as
     // `cas_promote_taker_context`. The maker's pubkey, master key and trade
@@ -987,7 +1006,7 @@ pub async fn cas_complete_pretrade_take(
         "UPDATE orders SET status = ?2, event_id = ?3, {taker_columns}, \
          fiat_amount = ?10, amount = ?11, fee = ?12, dev_fee = ?13, created_at = ?14, \
          buyer_invoice = ?15, preimage = ?16, hash = ?17, taken_at = ?18 \
-         WHERE id = ?1 AND status IN ({PRETRADE_STATUSES}{extra_status})"
+         WHERE id = ?1 AND {status_guard}"
     );
     // The slots the unselected side would have used stay bound but unreferenced.
     let result = sqlx::query(AssertSqlSafe(query.as_str()))
@@ -1012,6 +1031,40 @@ pub async fn cas_complete_pretrade_take(
         .execute(pool)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    Ok(result.rows_affected() > 0)
+}
+
+/// Compare-and-swap `waiting-buyer-invoice` → `active` once the buyer of an
+/// already-funded order sends their payout invoice (`add_invoice`, escrow
+/// paid). Writes only what that transition changes — the status, the
+/// event id of the published revision and the buyer's invoice — and only
+/// while the row still waits for *this* buyer's invoice over *this*
+/// escrow (`buyer_pubkey` and `hash` as read).
+///
+/// A full-row write of the handler's snapshot would resurrect an order the
+/// waiting-state timeout job canceled meanwhile — status, seller and
+/// escrow hash restored over a hold invoice LND already refunded. Returns
+/// `false` when the order moved on; the caller must then not report the
+/// trade as active.
+pub async fn cas_activate_after_buyer_invoice(
+    pool: &SqlitePool,
+    order: &Order,
+) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE orders SET status = ?2, event_id = ?3, buyer_invoice = ?4 \
+         WHERE id = ?1 AND status = ?5 AND buyer_pubkey = ?6 AND hash = ?7",
+    )
+    .bind(order.id)
+    .bind(Status::Active.to_string())
+    .bind(order.event_id.clone())
+    .bind(order.buyer_invoice.as_deref())
+    .bind(Status::WaitingBuyerInvoice.to_string())
+    .bind(order.buyer_pubkey.as_deref())
+    .bind(order.hash.as_deref())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     Ok(result.rows_affected() > 0)
 }
@@ -1093,6 +1146,15 @@ pub async fn update_order_cashu_escrow(
     expected_status: Status,
     new_status: Status,
 ) -> Result<bool, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    // A token that reached the lock already parsed in `verify_escrow_token`,
+    // so an unparsable one here has no proofs to register.
+    let ys = crate::cashu::escrow_proof_ys(token).unwrap_or_default();
+
+    // One transaction: the lock and the proofs it consumes land together or
+    // not at all, and the write lock taken by the UPDATE serialises two
+    // submissions that carry the same proofs.
+    let mut tx = pool.begin().await.map_err(db_err)?;
     let result = sqlx::query(
         r#"
             UPDATE orders
@@ -1114,11 +1176,34 @@ pub async fn update_order_cashu_escrow(
     .bind(new_status.to_string())
     .bind(order_id)
     .bind(expected_status.to_string())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        return Ok(false);
+    }
 
-    Ok(result.rows_affected() > 0)
+    for y in &ys {
+        let held_by_other: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM cashu_escrow_proofs WHERE y = ?1 AND order_id <> ?2")
+                .bind(y)
+                .bind(order_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db_err)?;
+        if held_by_other.is_some() {
+            // Dropping `tx` rolls the order update back: nothing was locked.
+            return Ok(false);
+        }
+        sqlx::query("INSERT OR IGNORE INTO cashu_escrow_proofs (y, order_id) VALUES (?1, ?2)")
+            .bind(y)
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_err)?;
+    }
+    tx.commit().await.map_err(db_err)?;
+    Ok(true)
 }
 
 /// Atomically claim an order's status transition (Track A **TA-2**).
@@ -1168,15 +1253,19 @@ pub async fn claim_order_status(
 /// [`update_order_cashu_escrow`] repeats the predicate inside the CAS so two
 /// concurrent submissions cannot both slip past this check.
 ///
-/// This is token-level (whole-token) uniqueness. Proof-level uniqueness —
-/// recording each `Y = hash_to_curve(secret)`, which also catches a token
-/// re-serialised or re-split around the same proofs — lands with the
-/// `cashu_fee_proofs` table in TA-1f (`docs/cashu/02-track-a-lock.md` §4A).
+/// Uniqueness is by proof, not by string: each `Y = hash_to_curve(secret)` is
+/// recorded in `cashu_escrow_proofs` when an escrow locks, so a token
+/// re-serialised around the same proofs is reused too. A token
+/// that is split or merged into different proofs is a different escrow.
+/// A proof stays registered to its order after the order ends: the 2-of-3
+/// condition names that order's trade keys, so the token has no other use,
+/// and releasing rows would need a hook in every terminal path (tracks B–D).
 pub async fn cashu_escrow_token_in_use(
     pool: &SqlitePool,
     token: &str,
     exclude_order_id: Uuid,
 ) -> Result<bool, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
     // `SELECT 1` rather than a column: existence is the whole question, and
     // `orders.id` is stored as a BLOB uuid that would need decoding for nothing.
     let found: Option<(i64,)> = sqlx::query_as(
@@ -1191,9 +1280,26 @@ pub async fn cashu_escrow_token_in_use(
     .bind(exclude_order_id)
     .fetch_optional(pool)
     .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    .map_err(db_err)?;
+    if found.is_some() {
+        return Ok(true);
+    }
 
-    Ok(found.is_some())
+    // The same proofs under another string.
+    for y in crate::cashu::escrow_proof_ys(token).unwrap_or_default() {
+        let held: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM cashu_escrow_proofs WHERE y = ?1 AND order_id <> ?2 LIMIT 1",
+        )
+        .bind(y)
+        .bind(exclude_order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db_err)?;
+        if held.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Every order with a locked Cashu escrow, for restore/monitoring after a
@@ -1310,6 +1416,126 @@ pub async fn find_escrow_deadline_orders(
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     Ok(orders)
+}
+
+/// How many consecutive no-route failures the buyer payout of an order has
+/// had (`orders.payout_no_route_streak`), which decides the routing fee cap
+/// of its next attempt (#1163). `None` when the order does not exist.
+/// Dispatch reads it with the claim ([`claim_buyer_payout`]); this is for
+/// tests.
+#[cfg(test)]
+pub async fn payout_no_route_streak(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, i64>("SELECT payout_no_route_streak FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// LND's record of the buyer payout failure last accounted for on an order
+/// (`orders.payout_failed_record_ns`, the record's `creation_time_ns`), or
+/// `None` when no release has seen one. A looked-up failure with this same
+/// value is not a new one (`failure_is_this_attempts` in
+/// `src/app/release.rs`). `Ok(None)` also when the order does not exist.
+pub async fn payout_failed_record_ns(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<i64>, MostroError> {
+    sqlx::query_scalar::<_, Option<i64>>("SELECT payout_failed_record_ns FROM orders WHERE id = ?")
+        .bind(order_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
+/// A buyer payout failure counted by [`record_counted_payout_failure`].
+#[derive(Debug, Clone)]
+pub struct CountedPayoutFailure {
+    /// The order with this failure counted (`failed_payment`,
+    /// `payment_attempts`), as written.
+    pub order: Order,
+    /// No attempt had been counted before this one (`payment_attempts` was
+    /// 0): the buyer gets the first-failure notice.
+    pub is_first_failure: bool,
+}
+
+/// Release a failed buyer payout's claim and count the failure, in one
+/// guarded write (#1163).
+///
+/// The same write sets `failed_payment`, advances `payment_attempts` as
+/// `Order::count_failed_payment` does (up to `retries_number`), and either
+/// extends the no-route streak (`extends_no_route_streak`) or sets it back to
+/// 0. Until it commits the claim is held, so neither the retry job
+/// (`find_failed_payment`) nor an invoice replacement (`pay_new_invoice`) can
+/// act on the order in between: a retry always reads the cap this failure
+/// earned, and a replacement's reset can never be overwritten by the failure
+/// of the invoice it replaced.
+///
+/// `failed_record_ns` is LND's record of this failure, when the caller has
+/// one: it is stored as the one accounted for ([`payout_failed_record_ns`]),
+/// and an earlier value is kept when there is none.
+///
+/// Scoped to `payment_hash` and `claimed_at` like [`fail_order_payout`]:
+/// `Ok(None)` when this caller no longer owns the claim (nothing written, no
+/// notification due). The counters are re-checked in the `UPDATE`, so a
+/// concurrent writer between the read and the write also yields `Ok(None)`
+/// and leaves the claim for reconciliation, never a lost count.
+pub async fn record_counted_payout_failure(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+    claimed_at: Option<i64>,
+    retries_number: i64,
+    extends_no_route_streak: bool,
+    failed_record_ns: Option<i64>,
+) -> Result<Option<CountedPayoutFailure>, MostroError> {
+    let db_err = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let Some(before) = sqlx::query_as::<_, Order>(
+        "SELECT * FROM orders WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
+    )
+    .bind(order_id)
+    .bind(payment_hash)
+    .bind(claimed_at)
+    .fetch_optional(pool)
+    .await
+    .map_err(db_err)?
+    else {
+        return Ok(None);
+    };
+
+    let mut order = before.clone();
+    order.count_failed_payment(retries_number);
+    let result = sqlx::query(
+        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, \
+         failed_payment = ?1, payment_attempts = ?2, \
+         payout_no_route_streak = CASE WHEN ?3 THEN payout_no_route_streak + 1 ELSE 0 END, \
+         payout_failed_record_ns = COALESCE(?9, payout_failed_record_ns) \
+         WHERE id = ?4 AND payout_payment_hash = ?5 AND payout_claimed_at IS ?6 \
+         AND failed_payment IS ?7 AND payment_attempts IS ?8",
+    )
+    .bind(order.failed_payment)
+    .bind(order.payment_attempts)
+    .bind(extends_no_route_streak)
+    .bind(order_id)
+    .bind(payment_hash)
+    .bind(claimed_at)
+    .bind(before.failed_payment)
+    .bind(before.payment_attempts)
+    .bind(failed_record_ns)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    Ok(Some(CountedPayoutFailure {
+        order,
+        is_first_failure: before.payment_attempts == 0,
+    }))
 }
 
 pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, MostroError> {
@@ -1522,20 +1748,51 @@ pub async fn claim_order_payout(
     order_id: Uuid,
     payment_hash: &str,
 ) -> Result<Option<i64>, MostroError> {
+    Ok(claim_buyer_payout(pool, order_id, payment_hash)
+        .await?
+        .map(|claim| claim.claimed_at))
+}
+
+/// A payout claim taken by [`claim_buyer_payout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PayoutClaim {
+    /// The claim's timestamp token (see [`claim_order_payout`]).
+    pub claimed_at: i64,
+    /// `orders.payout_no_route_streak` as of the claim, which sets the
+    /// routing fee cap of this payout (#1163).
+    pub no_route_streak: i64,
+}
+
+/// [`claim_order_payout`], returning the no-route streak from the same
+/// write. The cap is read with the claim instead of after it: no separate
+/// read can fail and leave the attempt at the first cap, and nothing is
+/// awaited between the claim and the dispatch task's first refresh
+/// (CodeRabbit review on #1167). The streak cannot change while the claim is
+/// held: only the release of this claim and a new invoice write it, and a new
+/// invoice is refused while a claim is held.
+pub async fn claim_buyer_payout(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+) -> Result<Option<PayoutClaim>, MostroError> {
     let claimed_at = chrono::Utc::now().timestamp();
-    let result = sqlx::query(
+    let streak = sqlx::query_scalar::<_, i64>(
         "UPDATE orders SET payout_payment_hash = ?1, payout_claimed_at = ?2 \
          WHERE id = ?3 AND payout_payment_hash IS NULL AND status = 'settled-hold-invoice' \
-           AND hold_settled_at IS NOT NULL",
+           AND hold_settled_at IS NOT NULL \
+         RETURNING payout_no_route_streak",
     )
     .bind(payment_hash)
     .bind(claimed_at)
     .bind(order_id)
-    .execute(pool)
+    .fetch_optional(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    Ok((result.rows_affected() > 0).then_some(claimed_at))
+    Ok(streak.map(|no_route_streak| PayoutClaim {
+        claimed_at,
+        no_route_streak,
+    }))
 }
 
 /// Re-validate ownership of a payout claim and refresh its timestamp, as one
@@ -1633,13 +1890,30 @@ pub async fn fail_order_payout(
     payment_hash: &str,
     claimed_at: Option<i64>,
 ) -> Result<bool, MostroError> {
+    fail_order_payout_of_record(pool, order_id, payment_hash, claimed_at, None).await
+}
+
+/// [`fail_order_payout`] for a failure LND holds a record of
+/// (`failed_record_ns`): the same write stores it as the one accounted for
+/// ([`payout_failed_record_ns`]), so a later lookup that returns this record
+/// again is not read as a new failure. An earlier value is kept when there is
+/// none.
+pub async fn fail_order_payout_of_record(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    payment_hash: &str,
+    claimed_at: Option<i64>,
+    failed_record_ns: Option<i64>,
+) -> Result<bool, MostroError> {
     let result = sqlx::query(
-        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, failed_payment = true \
+        "UPDATE orders SET payout_payment_hash = NULL, payout_claimed_at = NULL, failed_payment = true, \
+         payout_failed_record_ns = COALESCE(?4, payout_failed_record_ns) \
          WHERE id = ?1 AND payout_payment_hash = ?2 AND payout_claimed_at IS ?3",
     )
     .bind(order_id)
     .bind(payment_hash)
     .bind(claimed_at)
+    .bind(failed_record_ns)
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
@@ -2675,8 +2949,8 @@ async fn process_restore_session_work(
 
 /// Background task manager for restore sessions
 pub struct RestoreSessionManager {
-    sender: tokio::sync::mpsc::Sender<RestoreSessionInfo>,
-    receiver: tokio::sync::mpsc::Receiver<RestoreSessionInfo>,
+    sender: tokio::sync::mpsc::Sender<Result<RestoreSessionInfo, MostroError>>,
+    receiver: tokio::sync::mpsc::Receiver<Result<RestoreSessionInfo, MostroError>>,
 }
 
 impl Default for RestoreSessionManager {
@@ -2697,37 +2971,50 @@ impl RestoreSessionManager {
         pool: SqlitePool,
         master_key: String,
     ) -> Result<(), MostroError> {
-        let sender = self.sender.clone();
-
-        // Use spawn_blocking to avoid blocking the async runtime
         let handle = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            match handle.block_on(process_restore_session_work(pool, master_key)) {
-                Ok(restore_data) => {
-                    // No need for an async context just to send; this is a blocking thread.
-                    if let Err(e) = sender.blocking_send(restore_data) {
-                        tracing::warn!(
-                            "RestoreSessionManager: receiver dropped before sending result: {}",
-                            e
-                        );
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("Failed to process restore session work: {}", e);
-                }
-            }
-        });
-
+        self.spawn_worker(move || handle.block_on(process_restore_session_work(pool, master_key)));
         Ok(())
     }
 
+    /// Run `work` on a blocking thread and deliver its outcome through the
+    /// channel, whether it returns an error or panics.
+    fn spawn_worker<F>(&self, work: F)
+    where
+        F: FnOnce() -> Result<RestoreSessionInfo, MostroError> + Send + 'static,
+    {
+        let sender = self.sender.clone();
+
+        // Use spawn_blocking to avoid blocking the async runtime
+        tokio::task::spawn_blocking(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| {
+                    Err(MostroInternalErr(ServiceError::UnexpectedError(
+                        "restore session worker panicked".to_string(),
+                    )))
+                });
+            if let Err(e) = &outcome {
+                tracing::error!("Failed to process restore session work: {}", e);
+            }
+            // The manager keeps its own `sender`, so the channel never closes
+            // on its own: a failure has to travel through it, otherwise the
+            // receiver waits out the whole timeout.
+            // No need for an async context just to send; this is a blocking thread.
+            if let Err(e) = sender.blocking_send(outcome) {
+                tracing::warn!(
+                    "RestoreSessionManager: receiver dropped before sending result: {}",
+                    e
+                );
+            }
+        });
+    }
+
     /// Check for completed restore session results
-    pub async fn check_results(&mut self) -> Option<RestoreSessionInfo> {
+    pub async fn check_results(&mut self) -> Option<Result<RestoreSessionInfo, MostroError>> {
         self.receiver.try_recv().ok()
     }
 
     /// Wait for the next restore session result
-    pub async fn wait_for_result(&mut self) -> Option<RestoreSessionInfo> {
+    pub async fn wait_for_result(&mut self) -> Option<Result<RestoreSessionInfo, MostroError>> {
         self.receiver.recv().await
     }
 }
@@ -2829,6 +3116,8 @@ mod tests {
                 payout_payment_hash char(64),
                 payout_claimed_at integer,
                 hold_settled_at integer,
+                payout_no_route_streak integer not null default 0,
+                payout_failed_record_ns integer,
                 release_claimed_at integer,
                 release_prior_status varchar(32)
             )
@@ -2874,6 +3163,17 @@ mod tests {
                 slashed_reason varchar(16),
                 slashed_at integer,
                 created_at integer not null
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS cashu_escrow_proofs (
+                y char(66) primary key not null,
+                order_id char(36) not null
             )
             "#,
         )
@@ -4435,12 +4735,20 @@ mod tests {
         let pool = migrated_pool().await;
         // `waiting-buyer-invoice` is legitimate only for the `add_invoice`
         // → `show_hold_invoice` caller, which passes `true`.
-        for (from, allow_wbi) in [
+        for (from, from_wbi) in [
             ("pending", false),
             ("waiting-taker-bond", false),
             ("waiting-buyer-invoice", true),
         ] {
             let mut order = insert_pretrade_order(&pool, from).await;
+            if from_wbi {
+                // At `waiting-buyer-invoice` the taker is already recorded,
+                // and the buyer-invoice CAS requires the row to still name
+                // the buyer it was read with.
+                use mostro_core::db::Crud;
+                order.buyer_pubkey = Some("bb".repeat(32));
+                order = order.update(&pool).await.unwrap();
+            }
             // What the take handlers mutate in memory before persisting:
             // the transition, the taker context, the computed amounts and
             // the take timestamp (`set_timestamp_now()` — the scheduler's
@@ -4460,7 +4768,7 @@ mod tests {
             order.hash = Some("ee".repeat(32));
             order.preimage = Some("ff".repeat(32));
 
-            let won = super::cas_complete_pretrade_take(&pool, &order, allow_wbi)
+            let won = super::cas_complete_pretrade_take(&pool, &order, from_wbi)
                 .await
                 .unwrap();
             assert!(won, "{from} must accept the take transition");
@@ -4677,6 +4985,149 @@ mod tests {
         let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
         assert_eq!(after.status, "canceled");
         assert_ne!(after.event_id, "ev-escrow");
+    }
+
+    /// `add_invoice` snapshots a sell order at `waiting-buyer-invoice`; the
+    /// timeout job then republishes it (`pending`, taker stripped). The
+    /// buyer's stale escrow storage must lose: committing it would hand the
+    /// order back to the taker the timeout just removed.
+    #[tokio::test]
+    async fn cas_complete_pretrade_take_buyer_invoice_loses_on_a_republished_order() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let mut order = insert_pretrade_order(&pool, "waiting-buyer-invoice").await;
+        order.buyer_pubkey = Some("bb".repeat(32));
+        order.master_buyer_pubkey = Some("bb".repeat(32));
+        let order = order.update(&pool).await.unwrap();
+
+        // `add_invoice` → `show_hold_invoice` snapshot.
+        let mut stale = order.clone();
+
+        // Timeout job: back to the book, taker stripped.
+        super::update_order_to_initial_state(&pool, order.id, order.amount, order.fee, 0)
+            .await
+            .unwrap();
+        super::edit_pubkeys_order(&pool, &order).await.unwrap();
+        let mid = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(mid.status, "pending");
+        assert!(mid.buyer_pubkey.is_none());
+
+        stale.status = super::Status::WaitingPayment.to_string();
+        stale.event_id = "ev-escrow".to_string();
+        stale.hash = Some("ee".repeat(32));
+        stale.preimage = Some("ff".repeat(32));
+        let won = super::cas_complete_pretrade_take(&pool, &stale, true)
+            .await
+            .unwrap();
+        assert!(
+            !won,
+            "a stale buyer-invoice CAS must not reclaim a republished order"
+        );
+
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "pending");
+        assert!(after.buyer_pubkey.is_none());
+        assert_ne!(after.event_id, "ev-escrow");
+    }
+
+    /// A funded buy order waiting for the buyer's invoice.
+    async fn insert_funded_wbi_buy_order(pool: &SqlitePool) -> super::Order {
+        use mostro_core::db::Crud;
+        super::Order {
+            id: uuid::Uuid::new_v4(),
+            kind: "buy".to_string(),
+            status: "waiting-buyer-invoice".to_string(),
+            creator_pubkey: "bb".repeat(32),
+            buyer_pubkey: Some("bb".repeat(32)),
+            master_buyer_pubkey: Some("bb".repeat(32)),
+            seller_pubkey: Some("aa".repeat(32)),
+            master_seller_pubkey: Some("aa".repeat(32)),
+            fiat_code: "USD".to_string(),
+            payment_method: "bank".to_string(),
+            amount: 100_000,
+            fiat_amount: 100,
+            hash: Some("cc".repeat(32)),
+            preimage: Some("dd".repeat(32)),
+            event_id: "ev-wbi".to_string(),
+            ..Default::default()
+        }
+        .create(pool)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cas_activate_after_buyer_invoice_writes_only_the_transition() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let order = insert_funded_wbi_buy_order(&pool).await;
+
+        let mut activating = order.clone();
+        activating.status = super::Status::Active.to_string();
+        activating.event_id = "ev-active".to_string();
+        activating.buyer_invoice = Some("lnbc1invoice".to_string());
+        // Fields the transition does not own must not be written back.
+        activating.amount = 1;
+
+        assert!(super::cas_activate_after_buyer_invoice(&pool, &activating)
+            .await
+            .unwrap());
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "active");
+        assert_eq!(after.event_id, "ev-active");
+        assert_eq!(after.buyer_invoice, Some("lnbc1invoice".to_string()));
+        assert_eq!(after.amount, 100_000);
+    }
+
+    /// The timeout job canceled the order (escrow refunded at LND, seller
+    /// stripped) after `add_invoice` read it: the stale activation must not
+    /// resurrect it.
+    #[tokio::test]
+    async fn cas_activate_after_buyer_invoice_loses_on_a_timed_out_order() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let order = insert_funded_wbi_buy_order(&pool).await;
+        let mut stale = order.clone();
+
+        let mut canceled = super::edit_pubkeys_order(&pool, &order).await.unwrap();
+        canceled.status = super::Status::Canceled.to_string();
+        canceled.update(&pool).await.unwrap();
+
+        stale.status = super::Status::Active.to_string();
+        stale.event_id = "ev-active".to_string();
+        assert!(!super::cas_activate_after_buyer_invoice(&pool, &stale)
+            .await
+            .unwrap());
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "canceled");
+        assert!(after.seller_pubkey.is_none());
+        assert_ne!(after.event_id, "ev-active");
+    }
+
+    #[tokio::test]
+    async fn cas_activate_after_buyer_invoice_requires_the_same_buyer_and_escrow() {
+        let pool = migrated_pool().await;
+        let order = insert_funded_wbi_buy_order(&pool).await;
+
+        let mut other_buyer = order.clone();
+        other_buyer.buyer_pubkey = Some("ee".repeat(32));
+        assert!(
+            !super::cas_activate_after_buyer_invoice(&pool, &other_buyer)
+                .await
+                .unwrap()
+        );
+
+        let mut other_escrow = order.clone();
+        other_escrow.hash = Some("ff".repeat(32));
+        assert!(
+            !super::cas_activate_after_buyer_invoice(&pool, &other_escrow)
+                .await
+                .unwrap()
+        );
+
+        use mostro_core::db::Crud;
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "waiting-buyer-invoice");
     }
 
     #[tokio::test]
@@ -5108,6 +5559,57 @@ mod tests {
             .unwrap();
         assert!(owned, "clearing an owned claim must report ownership");
         assert!(payout_hash_of(&pool, id).await.is_none());
+    }
+
+    /// #1167: a release stores LND's record of the failure it acted on, and
+    /// one without a record keeps the value.
+    #[tokio::test]
+    async fn a_failed_payout_release_stores_the_record_it_accounted_for() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        let hash = "f".repeat(64);
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            None
+        );
+
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(
+            super::fail_order_payout_of_record(&pool, id, &hash, claimed_at, Some(41))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(41)
+        );
+
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        assert!(super::fail_order_payout(&pool, id, &hash, claimed_at)
+            .await
+            .unwrap());
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(41)
+        );
+
+        let claimed_at = super::claim_order_payout(&pool, id, &hash).await.unwrap();
+        let counted =
+            super::record_counted_payout_failure(&pool, id, &hash, claimed_at, 3, true, Some(42))
+                .await
+                .unwrap();
+        assert!(counted.is_some());
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, id).await.unwrap(),
+            Some(42)
+        );
+        assert_eq!(
+            super::payout_failed_record_ns(&pool, uuid::Uuid::new_v4())
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -6756,6 +7258,268 @@ mod tests {
         );
     }
 
+    /// The same two proofs written as four different token strings: a memo,
+    /// another proof order and the V3 encoding each change the string, but the
+    /// money behind them is the same.
+    fn one_proof_set_as_four_tokens() -> (String, String, String, String) {
+        use cdk::mint_url::MintUrl;
+        use cdk::nuts::nut00::Proof;
+        use cdk::nuts::nut02::Id;
+        use cdk::nuts::{CurrencyUnit, PublicKey, Token};
+        use cdk::secret::Secret;
+        use cdk::Amount;
+        use std::str::FromStr;
+
+        let proof = |secret: &str| Proof {
+            keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+            amount: Amount::from(50u64),
+            secret: Secret::new(secret.to_string()),
+            c: PublicKey::from_str(
+                "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
+            )
+            .unwrap(),
+            witness: None,
+            dleq: None,
+            p2pk_e: None,
+        };
+        let mint = || MintUrl::from_str("https://mint.example.com").unwrap();
+        let (a, b) = (proof("secret-a"), proof("secret-b"));
+        let plain =
+            Token::new(mint(), vec![a.clone(), b.clone()], None, CurrencyUnit::Sat).to_string();
+        let with_memo = Token::new(
+            mint(),
+            vec![a.clone(), b.clone()],
+            Some("again".to_string()),
+            CurrencyUnit::Sat,
+        )
+        .to_string();
+        let reordered = Token::new(mint(), vec![b, a], None, CurrencyUnit::Sat).to_string();
+        // The legacy V3 encoding (`cashuA…`) of the very same proofs.
+        let v3 = match Token::from_str(&plain).unwrap() {
+            Token::TokenV4(t) => cdk::nuts::nut00::TokenV3::from(t).to_string(),
+            other => other.to_string(),
+        };
+        (plain, with_memo, reordered, v3)
+    }
+
+    #[tokio::test]
+    async fn cashu_escrow_refuses_the_same_proofs_written_as_another_token() {
+        // uniqueness was decided on the token STRING, so a seller
+        // could re-serialize one proof set and back a second order with money
+        // that only pays out once.
+        let (plain, with_memo, reordered, v3) = one_proof_set_as_four_tokens();
+        assert_ne!(plain, with_memo);
+        assert_ne!(plain, reordered);
+        assert!(v3.starts_with("cashuA") && plain.starts_with("cashuB"));
+
+        let pool = setup_orders_db().await.unwrap();
+        let first = uuid::Uuid::new_v4();
+        let second = uuid::Uuid::new_v4();
+        let third = uuid::Uuid::new_v4();
+        let fourth = uuid::Uuid::new_v4();
+        for id in [first, second, third, fourth] {
+            insert_cashu_test_order(&pool, id, &Status::WaitingPayment.to_string()).await;
+        }
+        assert!(super::update_order_cashu_escrow(
+            &pool,
+            first,
+            "https://mint.example.com",
+            &plain,
+            1700000100,
+            Status::WaitingPayment,
+            Status::Active,
+        )
+        .await
+        .unwrap());
+
+        // The handler's early check sees the money is taken...
+        assert!(super::cashu_escrow_token_in_use(&pool, &with_memo, second)
+            .await
+            .unwrap());
+        assert!(super::cashu_escrow_token_in_use(&pool, &reordered, third)
+            .await
+            .unwrap());
+        assert!(super::cashu_escrow_token_in_use(&pool, &v3, fourth)
+            .await
+            .unwrap());
+        // ...and so does the atomic write, for every rewrite.
+        for (id, token) in [(second, &with_memo), (third, &reordered), (fourth, &v3)] {
+            let locked = super::update_order_cashu_escrow(
+                &pool,
+                id,
+                "https://mint.example.com",
+                token,
+                1700000200,
+                Status::WaitingPayment,
+                Status::Active,
+            )
+            .await
+            .unwrap();
+            assert!(!locked, "the same proofs must not back a second escrow");
+            let (_, stored, locked_at, status) = cashu_columns(&pool, id).await;
+            assert!(stored.is_none() && locked_at.is_none());
+            assert_eq!(status, Status::WaitingPayment.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn cashu_escrow_refuses_a_token_that_shares_one_proof_and_rolls_back() {
+        use cdk::mint_url::MintUrl;
+        use cdk::nuts::nut00::Proof;
+        use cdk::nuts::nut02::Id;
+        use cdk::nuts::{CurrencyUnit, PublicKey, Token};
+        use cdk::secret::Secret;
+        use cdk::Amount;
+        use std::str::FromStr;
+
+        let token_of = |secrets: &[&str]| {
+            let proofs = secrets
+                .iter()
+                .map(|s| Proof {
+                    keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+                    amount: Amount::from(50u64),
+                    secret: Secret::new(s.to_string()),
+                    c: PublicKey::from_str(
+                        "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
+                    )
+                    .unwrap(),
+                    witness: None,
+                    dleq: None,
+                    p2pk_e: None,
+                })
+                .collect();
+            Token::new(
+                MintUrl::from_str("https://mint.example.com").unwrap(),
+                proofs,
+                None,
+                CurrencyUnit::Sat,
+            )
+            .to_string()
+        };
+        let held = token_of(&["held-1", "held-2"]);
+        let overlapping = token_of(&["fresh-1", "held-2"]);
+        let disjoint = token_of(&["fresh-1", "fresh-2"]);
+
+        let pool = setup_orders_db().await.unwrap();
+        let (first, second, third) = (
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+        );
+        for id in [first, second, third] {
+            insert_cashu_test_order(&pool, id, &Status::WaitingPayment.to_string()).await;
+        }
+        let lock = |id, token: String| {
+            let pool = pool.clone();
+            async move {
+                super::update_order_cashu_escrow(
+                    &pool,
+                    id,
+                    "https://mint.example.com",
+                    &token,
+                    1700000100,
+                    Status::WaitingPayment,
+                    Status::Active,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(lock(first, held.clone()).await);
+        // One shared proof is enough to refuse, and the refusal leaves nothing
+        // behind: the unshared proof is still free for another order.
+        assert!(!lock(second, overlapping).await);
+        let (_, stored, _, _) = cashu_columns(&pool, second).await;
+        assert!(stored.is_none());
+        assert!(lock(third, disjoint).await);
+        // The order that holds the proofs may lock again with its own token.
+        assert!(
+            !lock(first, held).await,
+            "already locked: a replay is a no-op"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cashu_escrow_two_concurrent_submissions_of_the_same_proofs_lock_one_order() {
+        use cdk::mint_url::MintUrl;
+        use cdk::nuts::nut00::Proof;
+        use cdk::nuts::nut02::Id;
+        use cdk::nuts::{CurrencyUnit, PublicKey, Token};
+        use cdk::secret::Secret;
+        use cdk::Amount;
+        use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+        use std::str::FromStr;
+
+        // A file database with several connections, so the two submissions
+        // really race (an in-memory pool serialises them on one connection).
+        let path = std::env::temp_dir().join(format!("mostro-escrow-{}.db", uuid::Uuid::new_v4()));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(4)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(&path)
+                    .create_if_missing(true),
+            )
+            .await
+            .unwrap();
+        sqlx::migrate!().run(&pool).await.unwrap();
+
+        let token_of = |secret: &str, memo: &str| {
+            let proof = Proof {
+                keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+                amount: Amount::from(50u64),
+                secret: Secret::new(secret.to_string()),
+                c: PublicKey::from_str(
+                    "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
+                )
+                .unwrap(),
+                witness: None,
+                dleq: None,
+                p2pk_e: None,
+            };
+            Token::new(
+                MintUrl::from_str("https://mint.example.com").unwrap(),
+                vec![proof],
+                Some(memo.to_string()),
+                CurrencyUnit::Sat,
+            )
+            .to_string()
+        };
+
+        for round in 0..25 {
+            let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+            insert_cashu_test_order(&pool, a, &Status::WaitingPayment.to_string()).await;
+            insert_cashu_test_order(&pool, b, &Status::WaitingPayment.to_string()).await;
+            let secret = format!("race-{round}");
+            let (ta, tb) = (token_of(&secret, "a"), token_of(&secret, "b"));
+            let lock = |id, token: String| {
+                let pool = pool.clone();
+                tokio::spawn(async move {
+                    super::update_order_cashu_escrow(
+                        &pool,
+                        id,
+                        "https://mint.example.com",
+                        &token,
+                        1700000100,
+                        Status::WaitingPayment,
+                        Status::Active,
+                    )
+                    .await
+                    .unwrap()
+                })
+            };
+            let (ra, rb) = tokio::join!(lock(a, ta), lock(b, tb));
+            let won = [ra.unwrap(), rb.unwrap()];
+            assert_eq!(
+                won.iter().filter(|w| **w).count(),
+                1,
+                "round {round}: exactly one order may be funded by one proof"
+            );
+        }
+        pool.close().await;
+        let _ = std::fs::remove_file(&path);
+    }
+
     #[tokio::test]
     async fn cashu_escrow_token_in_use_ignores_the_order_being_locked() {
         // The reuse lookup answers "does SOME OTHER order hold this token?".
@@ -6952,8 +7716,8 @@ mod migration_and_query_tests {
     /// `restore_session_manager_delivers_background_results` clones this pool
     /// into a `spawn_blocking` worker: on a different connection that worker
     /// would find neither the migrations nor the inserted order, log an
-    /// error, deliver nothing, and leave the untimed `wait_for_result()`
-    /// blocked forever. Capping at one connection keeps every acquisition on
+    /// error and deliver a failure instead of the order. Capping at one
+    /// connection keeps every acquisition on
     /// the same database.
     async fn migrated_pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
@@ -7493,6 +8257,30 @@ mod migration_and_query_tests {
     }
 
     #[tokio::test]
+    async fn find_optional_dispute_by_order_id_distinguishes_absence_from_failure() {
+        let pool = migrated_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_dispute(&pool, order_id, "initiated", None).await;
+        assert_eq!(
+            find_optional_dispute_by_order_id(&pool, order_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .order_id,
+            order_id
+        );
+        assert!(find_optional_dispute_by_order_id(&pool, Uuid::new_v4())
+            .await
+            .unwrap()
+            .is_none());
+        pool.close().await;
+        assert!(matches!(
+            find_optional_dispute_by_order_id(&pool, order_id).await,
+            Err(MostroInternalErr(ServiceError::DbAccessError(_)))
+        ));
+    }
+
+    #[tokio::test]
     async fn has_pending_order_rejects_unknown_master_key_field() {
         let pool = migrated_pool().await;
         let err = has_pending_order_with_status(
@@ -7734,18 +8522,35 @@ mod migration_and_query_tests {
         let info = manager
             .wait_for_result()
             .await
-            .expect("background restore session must deliver");
+            .expect("background restore session must deliver")
+            .expect("restore session must succeed");
         assert_eq!(info.restore_orders.len(), 1);
         assert!(info.restore_disputes.is_empty());
 
-        // Invalid master key: worker logs the error, nothing is delivered.
+        // Invalid master key: the worker fails and delivers the error.
         manager
             .start_restore_session(pool.clone(), "not-hex".to_string())
             .await
             .unwrap();
-        // Give the blocking task a moment, then confirm no result arrived.
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let failed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), manager.wait_for_result())
+                .await
+                .expect("a failed worker must still deliver")
+                .expect("channel stays open");
+        assert!(failed.is_err());
         assert!(manager.check_results().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_session_manager_delivers_error_when_worker_panics() {
+        let mut manager = RestoreSessionManager::default();
+        manager.spawn_worker(|| panic!("simulated worker crash"));
+        let outcome =
+            tokio::time::timeout(std::time::Duration::from_secs(5), manager.wait_for_result())
+                .await
+                .expect("a panicking worker must still deliver")
+                .expect("channel stays open");
+        assert!(outcome.is_err());
     }
 
     // ── connect() ────────────────────────────────────────────────────────

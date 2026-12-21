@@ -1175,7 +1175,11 @@ mod tests {
         PaymentLookup {
             status,
             resolved_at: Some(1_700_000_300),
+            record_created_ns: None,
             failure_reason: failure_reason as i32,
+            failure_side: crate::lightning::failure::PayoutSide::Node,
+            htlc_in_flight: false,
+            fee_sat: 0,
         }
     }
 
@@ -1658,6 +1662,51 @@ mod tests {
                 wire::BondState::PendingPayout,
                 BondKind::Bond
             )]
+        );
+    }
+
+    /// The same republished order, when the settle of the taker's bond
+    /// failed: the slash is recorded but its HTLC is not settled yet, so
+    /// the bond waits in `pending-settle` for the retry job. The maker is
+    /// still owed that slash, and the reply must show it.
+    #[tokio::test]
+    async fn a_republished_order_still_shows_a_slash_whose_settle_is_pending() {
+        let ctx = setup_ctx().await;
+        let maker = pubkey();
+        let order = insert(
+            ctx.pool(),
+            Order {
+                creator_pubkey: maker.clone(),
+                seller_pubkey: Some(maker),
+                ..base_order()
+            },
+        )
+        .await;
+        insert_bond(
+            ctx.pool(),
+            order.id,
+            &pubkey(),
+            BondRole::Taker,
+            BondState::PendingSettle,
+            |bond| bond.slashed_reason = Some(BondSlashReason::Timeout.to_string()),
+        )
+        .await;
+
+        let info = snapshot(&ctx, order.id, &mut StubLn::idle()).await;
+
+        assert_eq!(info.status, "pending");
+        assert_eq!(info.buyer_trade_pubkey, None);
+        assert_eq!(
+            summary(&info),
+            vec![(
+                wire::BondRole::Taker,
+                wire::BondState::PendingSettle,
+                BondKind::Bond
+            )]
+        );
+        assert_eq!(
+            info.bonds[0].slash_reason,
+            Some(wire::BondSlashReason::Timeout)
         );
     }
 
