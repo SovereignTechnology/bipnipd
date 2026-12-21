@@ -1,0 +1,19 @@
+# gitleaks findings reviewed and accepted (repo-scan 2026-12, R-15). One exact fingerprint per line:
+# `<commit>:<file>:<rule>:<line>`, so a later commit is never covered. The live fixture line in src/config/mod.rs
+# carries an inline `# gitleaks:allow` (a TOML comment inside the test string) instead of a path:rule:line entry,
+# which would also hide a different value on that line in later commits (CodeRabbit, #25).
+#
+# Every entry is the same value: the test nsec that Mostro's own test settings use (the "Fake settings for
+# the test" block in src/config/mod.rs's test module, copied into other modules' test fixtures). It is
+# public test data, not a key of any deployment. Fingerprints and not a path allowlist: these files are
+# production modules with tests inside, and a path entry would stop generic-api-key from looking at the
+# rest of them. A new finding anywhere, or this one moving to another line, is reported again.
+
+# History reachable from main: test fixtures as they were added, since reformatted or moved.
+41836b1f7281adceaf3d29eaa6c4c4f6961621ba:src/app/rate_user.rs:generic-api-key:241
+41836b1f7281adceaf3d29eaa6c4c4f6961621ba:src/lightning/mod.rs:generic-api-key:471
+41836b1f7281adceaf3d29eaa6c4c4f6961621ba:src/app/dev_fee.rs:generic-api-key:1051
+41836b1f7281adceaf3d29eaa6c4c4f6961621ba:src/app/bond/flow.rs:generic-api-key:2040
+41836b1f7281adceaf3d29eaa6c4c4f6961621ba:src/app/bond/payout.rs:generic-api-key:3044
+fb4d10e69d28672584a62484a28b9f812c358e22:src/app/context.rs:generic-api-key:266
+91328e71fd97e4a155d2df6d3a6a750100179fa9:src/config/mod.rs:generic-api-key:19

@@ -10,8 +10,13 @@ name: Quality triage
 # out or runs pull request code: the title and description are read from the
 # event payload as data by run_triage.py, never interpolated into a shell,
 # and everything else comes from the API.
-
-on:
+#
+# zizmor flags pull_request_target as a dangerous trigger whatever the
+# workflow does. It stays: labelling a fork's pull request needs a write
+# token, which `pull_request` never gives a fork, and the job keeps to the
+# rules above (base-branch checkout without credentials, payload read as
+# data). Re-check those rules before changing anything below.
+on: # zizmor: ignore[dangerous-triggers]
   pull_request_target:
     # labeled/unlabeled only matter for `quality:exempt` (see the job's if).
     types: [opened, edited, reopened, synchronize, ready_for_review, labeled, unlabeled]

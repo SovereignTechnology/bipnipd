@@ -75,4 +75,7 @@ LABEL org.opencontainers.image.source="$MOSTRO_REPO" \
 # compose runs this as the invoking user's uid, which has no home and no
 # entry in /etc/passwd; /config is the only place mostrod writes.
 ENV HOME=/tmp
+# Without compose's `user:`, run as nobody rather than root. compose's
+# setting overrides this, so the harness behaves as before.
+USER 65534:65534
 CMD ["mostrod", "-d", "/config"]
