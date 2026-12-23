@@ -141,8 +141,10 @@ async fn admin_settle_action_with_settle(
     }
 
     // A release of this order that was handed back must not go ahead of the
-    // ruling once the escrow is settled.
-    if !crate::db::withdraw_release_claim(pool, order.id).await? {
+    // ruling once the escrow is settled. Its claim is kept for the case that the
+    // settle below lands without an answer, or that the daemon stops before the
+    // ruling is written: then the scheduler still sees to the buyer's payout.
+    if !crate::db::take_over_release_claim(pool, order.id).await? {
         return Err(MostroCantDo(CantDoReason::InvalidOrderStatus));
     }
 
@@ -184,40 +186,53 @@ async fn admin_settle_action_with_settle(
     // after an error here the order is still in dispute, and the same ruling
     // can be sent again.
     // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
-    let mut tx = crate::db::begin_write(pool)
+    let db_error = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let written: Result<_, MostroError> = async {
+        let mut tx = crate::db::begin_write(pool).await.map_err(db_error)?;
+        let result = sqlx::query(
+            "UPDATE orders SET status = ?, event_id = ?, hold_settled_at = ? \
+                 WHERE id = ? AND status = ?",
+        )
+        .bind(&order_updated.status)
+        .bind(&order_updated.event_id)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(order_updated.id)
+        .bind(Status::Dispute.to_string())
+        .execute(&mut *tx)
         .await
-        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
-    let result = sqlx::query(
-        "UPDATE orders SET status = ?, event_id = ?, hold_settled_at = ? \
-             WHERE id = ? AND status = ?",
-    )
-    .bind(&order_updated.status)
-    .bind(&order_updated.event_id)
-    .bind(chrono::Utc::now().timestamp())
-    .bind(order_updated.id)
-    .bind(Status::Dispute.to_string())
-    .execute(&mut *tx)
-    .await
-    .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
-
-    // A miss means another path owns the transition and completes the payout —
-    // but not the solver's `BondResolution`: `release_action` releases the taker
-    // bonds rather than applying the ruling. Pre-existing, out of scope here.
-    if result.rows_affected() == 0 {
-        tracing::warn!(
-            "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
-            order_updated.id
-        );
-        return Ok(());
+        .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let ruling = ruling.record(&order_updated, &mut tx).await?;
+        close_dispute_with_ruling(&mut tx, order_updated.id, DisputeStatus::Settled).await;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Some(ruling))
     }
-    let ruling = ruling
-        .record(&order_updated, &mut tx)
-        .await
-        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
-    close_dispute_with_ruling(&mut tx, order_updated.id, DisputeStatus::Settled).await;
-    tx.commit()
-        .await
-        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
+    .await;
+    let ruling = match written {
+        Ok(Some(ruling)) => ruling,
+        // A miss means another path owns the transition and completes the payout —
+        // but not the solver's `BondResolution`: `release_action` releases the taker
+        // bonds rather than applying the ruling. Pre-existing, out of scope here.
+        Ok(None) => {
+            tracing::warn!(
+                "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
+                order_updated.id
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            // The escrow is settled, so an earlier release would now go forward.
+            if let Err(e) = crate::db::withdraw_release_claim(pool, order_updated.id).await {
+                error!(
+                    order_id = %order_updated.id,
+                    "admin_settle: could not withdraw the claim of an earlier release; it may close the order without the ruling: {e}"
+                );
+            }
+            return Err(bond::ruling_not_recorded(order_updated.id, e));
+        }
+    };
 
     // Publish the end of the dispute. Best effort by construction: the helper
     // logs each failure instead of returning, which is what this position past

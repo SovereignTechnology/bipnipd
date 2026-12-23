@@ -976,11 +976,13 @@ or a legacy admin client):
       dispute is closed in the same write (if only that row fails, the
       resolution stands and the log says so), and nothing is published before it.
       Over Nostr the solver gets no reply to a write that failed: the log names
-      the order that waits for its resolution again. A release by the seller
-      that was handed back earlier is withdrawn before the settle, so that the
-      scheduler does not take it forward meanwhile. A row that already left
-      `Locked` is not touched and nothing is settled for it; this is logged as
-      an error.
+      the order that waits for its resolution again. The solver takes over the
+      claim of a release by the seller that was handed back earlier: the
+      scheduler takes that release forward only if the trade settle got no
+      answer, or the daemon stopped before this write, and nobody repeated the
+      resolution for ten minutes. If the write itself fails, the claim is
+      withdrawn. A row that already left `Locked` is not touched and nothing is
+      settled for it; this is logged as an error.
    2. **Settle the bond hold invoice** (`finish_bond_ruling`) via
       `settle_hold_invoice(preimage)`. This claims the bonded sats into
       Mostro's wallet at slash time. LND's idempotent "already settled"

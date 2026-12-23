@@ -649,7 +649,8 @@ async fn resolve_unmarked_release_claims(ctx: &AppContext) {
                 order.id
             ),
             UnmarkedClaimStep::TakeForward => {
-                match crate::db::mark_release_settled(ctx.pool(), order.id).await {
+                let claimed_until = chrono::Utc::now().timestamp() - UNMARKED_CLAIM_GRACE_SECS;
+                match crate::db::mark_release_settled(ctx.pool(), order.id, claimed_until).await {
                     Ok(true) => error!(
                         "order {}: a handed-back release settled at LND after all; release taken forward, payout follows",
                         order.id
