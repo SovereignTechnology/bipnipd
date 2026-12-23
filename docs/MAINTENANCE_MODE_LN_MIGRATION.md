@@ -603,9 +603,14 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
 Bonds on liquidity orders (table `liquidity_bonds`) are not closed by hand.
 They still count, so start with `allow_node_change = true`: the daemon ends
 the ones the new node does not know as `released`, and the old node's HTLCs
-refund the payers at expiry. Only `claimed` ones need a look before that
-start: the new node will pay them, so ask the recipient whether the old one
-already did, and if so set the row to `paid`.
+refund the payers at expiry. Two kinds need a look before that start:
+
+- `claimed`: the new node will pay them. Ask the recipient whether the old one
+  already did, and if so set the row to `paid`.
+- `slashed` with `node_done = 0`: the old node may have collected the bond
+  without the daemon hearing of it. Ask the payer whether the payment went
+  through. If it did, set `node_done = 1`: the recipient is then told, and the
+  new node pays the claim. If it did not, leave the row.
 
 A daemon‑side `ForceCloseOrder` RPC that updates the row without a node call
 would make step 3 safer. It is deliberately **not** part of this spec; it can

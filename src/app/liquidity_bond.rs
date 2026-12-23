@@ -505,13 +505,17 @@ pub async fn request(
         .ok_or_else(|| broken("a bond vanished while it was being made"))
 }
 
+/// LND's words for an invoice it does not have. The second ones are those of a node that has not
+/// made any yet.
+const UNKNOWN_INVOICE: [&str; 2] = ["unable to locate invoice", "there are no existing invoices"];
+
 /// Where a bond's hold invoice stands on the node. LND can be set to delete cancelled invoices,
 /// so one the node does not know counts as cancelled: it can no longer be paid or settled, and
 /// waiting for it would never end. That this is simply another node is ruled out at start-up:
 /// `app::maintenance` refuses a switch while a bond is open, unless told the old node is gone.
 async fn hold_state(node: &dyn LightningBackend, bond: &Bond) -> Result<HoldState, BackendError> {
     match node.hold_invoice_state(&bond.payment_hash).await {
-        Err(BackendError::Rejected(e)) if e.contains("unable to locate invoice") => {
+        Err(BackendError::Rejected(e)) if UNKNOWN_INVOICE.iter().any(|text| e.contains(text)) => {
             Ok(HoldState::Canceled)
         }
         seen => seen,
