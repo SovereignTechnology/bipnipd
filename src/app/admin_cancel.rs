@@ -8,7 +8,7 @@ use crate::db::{
 };
 use crate::lightning::LndConnector;
 use crate::nip33::{create_dispute_event_tags, new_dispute_event};
-use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
+use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
@@ -290,35 +290,22 @@ pub async fn admin_cancel_action(
         // rather than report success for a cancel that never committed.
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
-    // We create a Message for cancel
-    let message = Message::new_order(
-        Some(order.id),
-        request_id,
-        msg.get_inner_message_kind().trade_index,
-        Action::AdminCanceled,
-        None,
-    );
-
-    let message = message
-        .as_json()
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     // The escrow is already refunded and the order already `CanceledByAdmin`
-    // by this point, so a relay hiccup on a notification must not abort the
-    // handler: an early return here skips the bond resolution below and
-    // strands every `Locked` bond with no retry path (a second admin cancel
-    // is rejected by the `Dispute` guard, and only range maker bonds have a
-    // reconciler). Delivery is best effort, mirroring `notify_bond_slashed`.
-    for (role, destination) in [
-        ("admin", event.sender),
-        ("seller", seller_pubkey),
-        ("buyer", buyer_pubkey),
-    ] {
-        if let Err(e) = send_dm(destination, my_keys, &message, None).await {
-            error!(
-                order_id = %order.id,
-                "admin_cancel: failed to notify the {role} of the cancellation: {e}"
-            );
-        }
+    // by this point, so the notices are queued, as `admin_settle` does, and
+    // not sent from here: nothing may delay or skip the bond resolution
+    // below. A second admin cancel is rejected by the `Dispute` guard, and
+    // until the solver's slash is recorded the sweep that closes finished
+    // ranges would give the maker the whole bond back.
+    for destination in [event.sender, seller_pubkey, buyer_pubkey] {
+        enqueue_order_msg(
+            request_id,
+            Some(order.id),
+            Action::AdminCanceled,
+            None,
+            destination,
+            msg.get_inner_message_kind().trade_index,
+        )
+        .await;
     }
 
     // Phase 2: apply the solver's `BondResolution` to the bond rows

@@ -317,10 +317,19 @@ pub async fn apply_bond_resolution<L: SettleLightning + Send>(
     // Mirrors `slash_or_release_on_timeout`'s `slashed_row` (#768).
     let mut notify_rows: Vec<Bond> = Vec::new();
 
-    for (flag, side) in [
+    // A range maker's slice slash is recorded before the taker's bond is
+    // settled, because that settle waits for LND. The order is terminal by
+    // now, so meanwhile the reconcile sweep would release a range maker bond
+    // that has no recorded slash.
+    let mut sides = [
         (resolution.slash_seller, Side::Seller),
         (resolution.slash_buyer, Side::Buyer),
-    ] {
+    ];
+    if is_range && side_is_maker(order, Side::Buyer)? {
+        sides.reverse();
+    }
+
+    for (flag, side) in sides {
         if !flag {
             continue;
         }

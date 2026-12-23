@@ -2011,7 +2011,7 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
   stays `Locked` for the whole range life. Each maker slice slash inserts a
   child row (`PendingPayout`) and accumulates `slashed_share_sats` **without
   settling**. The Phase 3 payout scheduler skips any child row whose parent
-  is still `Locked` (`child_payout_blocked_by_locked_parent`). At range
+  is not `Slashed` (`child_payout_blocked_by_locked_parent`). At range
   close the parent HTLC is settled **once**, the per-child counterparty
   shares are paid, and the unslashed remainder is refunded to the maker.
   Mostro never fronts liquidity. (The alternative — eager per-child payout —
@@ -2022,6 +2022,15 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
   atomic SQLite transaction — so `Locked` is the sole in-flight state and the
   `Locked`-keyed reconciliation sweep covers every crash window (a retry
   re-settles harmlessly, since LND reports "already settled").
+- **A parent with a slashed slice is never released.** `release_bond`
+  refuses it in the same statement that would mark it `Released`, and the
+  slice insert requires a `Locked` parent, so the maker never gets the bond
+  back while a share of it is still owed. The close or the sweep settles it.
+- **A share whose parent HTLC is gone is lost.** LND cancels an accepted
+  hold invoice by itself shortly before its CLTV expiry. The parent then
+  goes to `Released`, the maker has the whole bond back, and the payout job
+  moves the child rows to `Released` with the slash metadata cleared and
+  logs an error. Nothing is paid out of the node's own funds.
 - **Slash share is computed in fiat, not sats.** The literal §11.2 formula
   divides sats by sats, but the slice sats and the bond-notional sats are
   quoted at *different* prices (take time vs publication time), so that

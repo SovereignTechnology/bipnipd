@@ -543,7 +543,9 @@ pub(crate) async fn release_bond_with<L: CancelLightning + Send>(
     let mut snapshot = bond.clone();
     for attempt in 0..MAX_ATTEMPTS {
         match release_bond_if_state_with(pool, &snapshot, ln).await? {
-            ReleaseBondOutcome::Released | ReleaseBondOutcome::AlreadyTerminal => return Ok(()),
+            ReleaseBondOutcome::Released
+            | ReleaseBondOutcome::AlreadyTerminal
+            | ReleaseBondOutcome::SliceSlashed => return Ok(()),
             ReleaseBondOutcome::StateMoved => {
                 let Some(fresh) = Bond::by_id(pool, bond.id)
                     .await
@@ -599,6 +601,9 @@ pub(crate) enum ReleaseBondOutcome {
     /// a concurrent `Locked` alone). Exit paths re-read and retry via
     /// [`release_bond`].
     StateMoved,
+    /// A slice of this range maker bond was slashed, so the bond is settled
+    /// at range close and never released. Row and invoice are untouched.
+    SliceSlashed,
 }
 
 /// Release only if the bond is still in `bond.state`. Used by the
@@ -636,17 +641,43 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     // overwrite a concurrent `Locked` row — including `locked_at` — after
     // cancelling the winner's HTLC. A miss means that row already moved;
     // leave it, and do not cancel.
+    //
+    // A parent with a slashed slice is refused in the same statement. The
+    // slice insert (`slash::record_maker_slice_slash`) requires a `Locked`
+    // parent, so whichever of the two commits first shuts the other out: the
+    // maker never gets the bond back while a share of it is still paid out.
     let released_at = Utc::now().timestamp();
-    let claimed =
-        sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state = ?")
-            .bind(BondState::Released.to_string())
-            .bind(released_at)
-            .bind(bond.id)
-            .bind(&bond.state)
-            .execute(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let claimed = sqlx::query(
+        "UPDATE bonds SET state = ?, released_at = ? \
+         WHERE id = ? AND state = ? \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM bonds slice \
+             WHERE slice.parent_bond_id = bonds.id AND slice.child_order_id IS NOT NULL)",
+    )
+    .bind(BondState::Released.to_string())
+    .bind(released_at)
+    .bind(bond.id)
+    .bind(&bond.state)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     if claimed.rows_affected() == 0 {
+        let slice_slashed: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM bonds WHERE parent_bond_id = ? AND child_order_id IS NOT NULL)",
+        )
+        .bind(bond.id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        if slice_slashed {
+            info!(
+                bond_id = %bond.id,
+                order_id = %bond.order_id,
+                "release_bond: a slice of this bond was slashed; it is settled at range close instead"
+            );
+            return Ok(ReleaseBondOutcome::SliceSlashed);
+        }
         info!(
             bond_id = %bond.id,
             order_id = %bond.order_id,
@@ -1701,13 +1732,23 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
         return Ok(());
     }
 
-    let mut updated = bond.clone();
-    updated.state = BondState::Released.to_string();
-    updated.released_at = Some(Utc::now().timestamp());
-    updated
-        .update(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // Only the state, and only over an active one: a slash recorded since the
+    // read above owns the row, and a full-row write would erase it. A range
+    // maker bond with slashed slices is released too: its HTLC is gone, and
+    // the payout job ends the shares it can no longer fund.
+    let released =
+        sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state IN (?, ?)")
+            .bind(BondState::Released.to_string())
+            .bind(Utc::now().timestamp())
+            .bind(bond.id)
+            .bind(BondState::Requested.to_string())
+            .bind(BondState::Locked.to_string())
+            .execute(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if released.rows_affected() == 0 {
+        return Ok(());
+    }
 
     info!(
         "Bond {} marked Released after LND cancel (order {})",

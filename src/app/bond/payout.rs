@@ -220,14 +220,14 @@ pub async fn run_bond_payout_cycle(
 /// [issue #750]: https://github.com/MostroP2P/mostro/issues/750
 /// Phase 6 — should the payout scheduler **skip** `bond` this tick because
 /// it is a child payout row (slice slash or maker refund) whose parent
-/// range bond is still `Locked`?
+/// range bond is not settled?
 ///
 /// The parent HTLC is settled only at range close
-/// (`resolve_range_maker_bond_at_close` → parent `Slashed`); until then the
-/// sats backing the child are not in Mostro's wallet, so the child must not
-/// request an invoice or attempt `send_payment`. A missing parent (should
-/// never happen) is treated as "skip" defensively. Non-child rows
-/// (`parent_bond_id IS NULL`) are never blocked.
+/// (`resolve_range_maker_bond_at_close` → parent `Slashed`); under any other
+/// parent state the sats backing the child are not in Mostro's wallet, so the
+/// child must not request an invoice or attempt `send_payment`. A missing
+/// parent (should never happen) is treated as "skip" defensively. Non-child
+/// rows (`parent_bond_id IS NULL`) are never blocked.
 async fn child_payout_blocked_by_locked_parent(
     pool: &Pool<Sqlite>,
     bond: &Bond,
@@ -236,7 +236,7 @@ async fn child_payout_blocked_by_locked_parent(
         return Ok(false);
     };
     match find_bond_by_id(pool, parent_id).await? {
-        Some(parent) => Ok(parent.state == BondState::Locked.to_string()),
+        Some(parent) => Ok(parent.state != BondState::Slashed.to_string()),
         None => {
             warn!(
                 bond_id = %bond.id,
@@ -248,6 +248,41 @@ async fn child_payout_blocked_by_locked_parent(
     }
 }
 
+/// End a slice slash whose parent bond went back to the maker: LND cancels an
+/// accepted hold invoice by itself shortly before its CLTV expiry, and a
+/// range can stay open that long. Nothing was claimed, so nothing is owed to
+/// the counterparty, as for a single bond whose settle came too late
+/// (`slash::abandon_pending_settle`). A row with a payment hash is left for
+/// the operator: that payment may have gone out.
+async fn end_slice_of_released_parent(pool: &Pool<Sqlite>, bond: &Bond) -> Result<(), MostroError> {
+    let ended = sqlx::query(
+        "UPDATE bonds \
+           SET state = ?, released_at = ?, slashed_at = NULL, slashed_reason = NULL, \
+               node_share_sats = NULL, payout_recipient = NULL \
+         WHERE id = ? AND state = ? AND payout_payment_hash IS NULL \
+           AND EXISTS ( \
+             SELECT 1 FROM bonds parent \
+             WHERE parent.id = bonds.parent_bond_id AND parent.state = ?)",
+    )
+    .bind(BondState::Released.to_string())
+    .bind(Utc::now().timestamp())
+    .bind(bond.id)
+    .bind(BondState::PendingPayout.to_string())
+    .bind(BondState::Released.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if ended.rows_affected() == 1 {
+        error!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            amount_sats = bond.amount_sats,
+            "bond payout: the parent bond was released before it was settled; the slice slash is lost"
+        );
+    }
+    Ok(())
+}
+
 async fn process_one_bond(
     pool: &Pool<Sqlite>,
     ln_client: &mut LndConnector,
@@ -255,13 +290,13 @@ async fn process_one_bond(
     lnd_sync: &crate::app::health::lnd_sync::LndSyncState,
 ) -> Result<(), MostroError> {
     // Phase 6 — a child payout row (slice slash or maker refund) must not
-    // be driven while its parent range bond is still `Locked`: the parent
-    // HTLC has not been settled, so the sats are not yet in Mostro's wallet
-    // and there is nothing to pay out from. `resolve_range_maker_bond_at_close`
-    // settles the parent (→ `Slashed`) at range close, which unblocks every
-    // child row on the next scheduler tick. Skip silently until then.
+    // be driven before its parent range bond is settled: until then the sats
+    // are not in Mostro's wallet and there is nothing to pay out from.
+    // `resolve_range_maker_bond_at_close` settles the parent (→ `Slashed`) at
+    // range close, which unblocks every child row on the next scheduler tick.
+    // Skip silently until then, or end the row if that can no longer happen.
     if child_payout_blocked_by_locked_parent(pool, bond).await? {
-        return Ok(());
+        return end_slice_of_released_parent(pool, bond).await;
     }
 
     let cfg = Settings::get_bond();
