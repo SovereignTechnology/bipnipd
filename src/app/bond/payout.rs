@@ -3500,6 +3500,84 @@ mod tests {
             .unwrap());
     }
 
+    /// Only a settled parent (`Slashed`) puts the sats of its children into
+    /// our wallet; under any other state a payout would be our own money.
+    #[tokio::test]
+    async fn child_payout_needs_a_settled_parent() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        for (state, blocked) in [
+            (BondState::Requested, true),
+            (BondState::Locked, true),
+            (BondState::PendingSettle, true),
+            (BondState::Released, true),
+            (BondState::Slashed, false),
+        ] {
+            let mut parent =
+                Bond::new_requested(order_id, maker_pk().to_string(), BondRole::Maker, 1_000);
+            parent.state = state.to_string();
+            let parent = create_bond(&pool, parent).await.unwrap();
+            let mut child = pending_payout_bond(order_id, maker_pk(), 400, 0, 0, None, None);
+            child.parent_bond_id = Some(parent.id);
+            child.child_order_id = Some(order_id);
+            assert_eq!(
+                child_payout_blocked_by_locked_parent(&pool, &child)
+                    .await
+                    .unwrap(),
+                blocked,
+                "parent {state}"
+            );
+        }
+    }
+
+    /// LND canceled the parent HTLC before the range closed (CLTV expiry):
+    /// the maker has the whole bond back, so the recorded share is lost,
+    /// like a slash whose settle came too late. The row must end, unpaid.
+    #[tokio::test]
+    async fn child_of_a_released_parent_ends_unpaid() {
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        let mut parent =
+            Bond::new_requested(order_id, maker_pk().to_string(), BondRole::Maker, 1_000);
+        parent.state = BondState::Released.to_string();
+        let parent = create_bond(&pool, parent).await.unwrap();
+
+        let now = Utc::now().timestamp();
+        let child_of_parent = |payment_hash: Option<String>| {
+            let mut child = pending_payout_bond(order_id, maker_pk(), 400, 200, now, None, None);
+            child.parent_bond_id = Some(parent.id);
+            child.child_order_id = Some(Uuid::new_v4());
+            child.payout_recipient = Some(taker_pk().to_string());
+            child.payout_payment_hash = payment_hash;
+            child
+        };
+        let unpaid = create_bond(&pool, child_of_parent(None)).await.unwrap();
+        // A payment that may have gone out is a matter for the operator.
+        let in_flight = create_bond(&pool, child_of_parent(Some("e".repeat(64))))
+            .await
+            .unwrap();
+
+        let mut ln = dead_lnd().await;
+        let lnd_sync = crate::app::health::lnd_sync::LndSyncState::new();
+        for child in [&unpaid, &in_flight] {
+            process_one_bond(&pool, &mut ln, child, &lnd_sync)
+                .await
+                .unwrap();
+        }
+
+        let unpaid = find_bond_by_id(&pool, unpaid.id).await.unwrap().unwrap();
+        assert_eq!(unpaid.state, BondState::Released.to_string());
+        assert!(unpaid.released_at.is_some());
+        assert_eq!(unpaid.slashed_reason, None);
+        assert_eq!(unpaid.node_share_sats, None);
+        assert_eq!(unpaid.payout_recipient, None);
+        let in_flight = find_bond_by_id(&pool, in_flight.id).await.unwrap().unwrap();
+        assert_eq!(in_flight.state, BondState::PendingPayout.to_string());
+    }
+
     #[tokio::test]
     async fn run_cycle_no_pending_bonds_is_a_cheap_noop() {
         init_test_settings();

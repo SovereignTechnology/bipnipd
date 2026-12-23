@@ -948,10 +948,9 @@ mod tests {
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
     /// invoice hash. The dispute row is moved to `SellerRefunded` and the
-    /// order to `CanceledByAdmin`, and the handler runs to completion even
-    /// though the DM fan-out fails here (no process-global Nostr client) —
-    /// notifications are best effort precisely so a relay failure can't skip
-    /// the bond resolution that follows them.
+    /// order to `CanceledByAdmin`. The notices are queued, never sent from
+    /// here: a slow or unreachable relay must not hold up the bond resolution
+    /// that follows them.
     #[tokio::test]
     async fn seller_dispute_without_hash_refunds_and_cancels() {
         let pool = setup_pool().await;
@@ -970,19 +969,13 @@ mod tests {
             .unwrap()
             .id;
 
-        let result = admin_cancel_action(
-            &ctx,
-            cancel_msg(order.id),
-            &admin_event(admin.public_key()),
-            &admin,
-            &mut ln,
-        )
-        .await;
+        let event = admin_event(admin.public_key());
+        let result = admin_cancel_action(&ctx, cancel_msg(order.id), &event, &admin, &mut ln).await;
 
-        assert!(
-            result.is_ok(),
-            "a failed DM must not abort the handler before bond resolution: {result:?}"
-        );
+        assert!(result.is_ok(), "{result:?}");
+        for party in [event.sender, seller, buyer] {
+            assert_eq!(queued_actions_for(party).await, vec![Action::AdminCanceled]);
+        }
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored_order.status, Status::CanceledByAdmin.to_string());

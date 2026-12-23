@@ -3633,6 +3633,34 @@ mod tests {
         assert!(after.released_at.is_none());
     }
 
+    /// A range maker bond with a recorded slice slash must be settled at
+    /// range close, never released: the maker would get the whole bond back
+    /// while the slice's share is still paid out. The caller here holds a
+    /// snapshot from before the slash.
+    #[tokio::test]
+    async fn release_bond_refuses_a_parent_with_a_slashed_slice() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let mut parent = make_bond(order_id, BondState::Locked);
+        parent.role = BondRole::Maker.to_string();
+        parent.hash = None;
+        let parent = create_bond(&pool, parent).await.unwrap();
+        let mut child = make_bond(order_id, BondState::PendingPayout);
+        child.role = BondRole::Maker.to_string();
+        child.hash = None;
+        child.parent_bond_id = Some(parent.id);
+        child.child_order_id = Some(order_id);
+        create_bond(&pool, child).await.unwrap();
+
+        release_bond(&pool, &parent).await.unwrap();
+        release_bonds_for_order(&pool, order_id).await.unwrap();
+
+        let after = Bond::by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(after.state, BondState::Locked.to_string());
+        assert_eq!(after.released_at, None);
+    }
+
     /// Exit path: a `Requested` snapshot released after the row locked
     /// must still cancel — re-read and retry from `Locked` so expiry /
     /// cancel jobs do not strand the HTLC (grunch on #986).
@@ -4137,6 +4165,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.state, BondState::PendingSettle.to_string());
+        assert_eq!(after.released_at, None);
+    }
+
+    /// The callback writes only the state, and only over an active one: a
+    /// slash recorded or settled meanwhile keeps its row.
+    #[tokio::test]
+    async fn canceled_callback_leaves_a_settled_slash_alone() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let mut b = make_bond(order_id, BondState::PendingPayout);
+        b.hash = Some("a".repeat(64));
+        b.slashed_reason = Some("lost-dispute".to_string());
+        create_bond(&pool, b).await.unwrap();
+
+        on_bond_invoice_canceled(&"a".repeat(64), &pool)
+            .await
+            .expect("a settled slash is a no-op");
+
+        let after = find_bond_by_hash(&pool, &"a".repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, BondState::PendingPayout.to_string());
         assert_eq!(after.released_at, None);
     }
 

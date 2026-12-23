@@ -3646,6 +3646,104 @@ mod tests {
         assert_eq!(children[0].child_order_id, Some(root.id));
     }
 
+    /// Settling the taker's bond asks LND, which can take a while, and the
+    /// order is already terminal: the reconcile sweep releases a range
+    /// maker bond with no recorded slash. So the slice slash comes first.
+    #[tokio::test]
+    async fn apply_records_the_range_slice_before_settling_the_taker_bond() {
+        struct SettleSeesSlices {
+            pool: Pool<Sqlite>,
+            slices_at_settle: Vec<i64>,
+        }
+        impl SettleLightning for SettleSeesSlices {
+            fn settle_hold_invoice<'a>(
+                &'a mut self,
+                _preimage: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), MostroError>> + Send + 'a>> {
+                Box::pin(async move {
+                    let slices = sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM bonds WHERE child_order_id IS NOT NULL",
+                    )
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap();
+                    self.slices_at_settle.push(slices);
+                    Ok(())
+                })
+            }
+        }
+
+        // The maker is the buyer here, the side a ruling lists last.
+        let pool = setup_pool().await;
+        let root = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
+        insert_range_order_row(&pool, &root).await;
+        insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        let mut taker = Bond::new_requested(root.id, taker_pk().to_string(), BondRole::Taker, 1000);
+        taker.state = BondState::Locked.to_string();
+        taker.preimage = Some(stub_preimage());
+        taker.create(&pool).await.unwrap();
+
+        let mut ln = SettleSeesSlices {
+            pool: pool.clone(),
+            slices_at_settle: Vec::new(),
+        };
+        let slashed = apply_bond_resolution(
+            &pool,
+            &mut ln,
+            &root,
+            &BondResolution {
+                slash_seller: true,
+                slash_buyer: true,
+            },
+            BondSlashReason::LostDispute,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(slashed.len(), 2, "both sides slashed");
+        assert_eq!(ln.slices_at_settle, vec![1]);
+    }
+
+    /// A slice slashed after the close looked for slashes: the release is
+    /// refused, and the next sweep settles the bond and refunds the rest.
+    #[tokio::test]
+    async fn a_slice_slashed_during_the_close_is_settled_by_the_sweep() {
+        let pool = setup_pool().await;
+        let mut root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
+        root.status = Status::CanceledByAdmin.to_string();
+        insert_range_order_row(&pool, &root).await;
+        let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        record_maker_slice_slash(
+            &pool,
+            &root,
+            &root,
+            &parent,
+            BondSlashReason::LostDispute,
+            0.5,
+        )
+        .await
+        .unwrap();
+
+        // What the close does once it has seen no slash.
+        release_bond(&pool, &parent).await.unwrap();
+
+        let stub = StubSettle::new();
+        assert_eq!(
+            reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await,
+            1
+        );
+        assert_eq!(stub.calls(), vec![stub_preimage()], "settled once");
+        let p = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(p.state, BondState::Slashed.to_string());
+        let paid_out: i64 = find_child_slashes_for_parent(&pool, parent.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.amount_sats)
+            .sum();
+        assert_eq!(paid_out, 1000, "share and refund add up to the bond");
+    }
+
     #[tokio::test]
     async fn maker_bond_resolves_from_descendant_slice() {
         // The maker bond lives on the range root; a slash on a descendant
