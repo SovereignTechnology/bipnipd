@@ -476,6 +476,7 @@ mod tests {
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::db::find_dispute_by_order_id;
     use crate::lightning::LndConnector;
+    use crate::util::{is_orderbook_publish_queued, ORDERBOOK_QUEUE_TEST_LOCK};
     use sqlx::SqlitePool;
     use std::sync::Arc;
 
@@ -934,9 +935,8 @@ mod tests {
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
     /// invoice hash. The dispute row is moved to `SellerRefunded` and the
-    /// order to `CanceledByAdmin`, and the handler runs to completion even
-    /// though the DM fan-out fails here (no process-global Nostr client) —
-    /// notifications are best effort precisely so a relay failure can't skip
+    /// order to `CanceledByAdmin`. The notices are queued, never sent from
+    /// here: the queue tries again when a relay fails, and nothing holds up
     /// the bond resolution that follows them.
     #[tokio::test]
     async fn seller_dispute_without_hash_refunds_and_cancels() {
@@ -956,19 +956,13 @@ mod tests {
             .unwrap()
             .id;
 
-        let result = admin_cancel_action(
-            &ctx,
-            cancel_msg(order.id),
-            &admin_event(admin.public_key()),
-            &admin,
-            &mut ln,
-        )
-        .await;
+        let event = admin_event(admin.public_key());
+        let result = admin_cancel_action(&ctx, cancel_msg(order.id), &event, &admin, &mut ln).await;
 
-        assert!(
-            result.is_ok(),
-            "a failed DM must not abort the handler before bond resolution: {result:?}"
-        );
+        assert!(result.is_ok(), "{result:?}");
+        for party in [event.sender, seller, buyer] {
+            assert_eq!(queued_actions_for(party).await, vec![Action::AdminCanceled]);
+        }
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored_order.status, Status::CanceledByAdmin.to_string());
@@ -1051,6 +1045,11 @@ mod tests {
         let result = admin_cancel_action(&ctx, ruling.clone(), &event, &admin, &mut ln).await;
 
         assert!(result.is_err(), "the solver must not be told it is done");
+        // No relay is connected here, so an order that is published is queued.
+        assert!(
+            !is_orderbook_publish_queued(order.id),
+            "relays must not show a canceled order while it is still in dispute"
+        );
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Dispute.to_string());
         for bond in [&maker, &taker] {
@@ -1067,12 +1066,18 @@ mod tests {
             .execute(ctx.pool())
             .await
             .unwrap();
-        admin_cancel_action(&ctx, ruling, &event, &admin, &mut ln)
-            .await
-            .unwrap();
+        {
+            // The reconciler's tests empty the same queue.
+            let _lock = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+            admin_cancel_action(&ctx, ruling, &event, &admin, &mut ln)
+                .await
+                .unwrap();
+            assert!(is_orderbook_publish_queued(order.id));
+        }
 
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        assert!(!stored.event_id.is_empty());
         // LND is not reachable here, so the maker's bond waits for the sweep,
         // with the slice recorded against it.
         let maker = Bond::by_id(ctx.pool(), maker.id).await.unwrap().unwrap();
@@ -1087,6 +1092,42 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
+    }
+
+    /// The dispute closes with the order or not at all: nothing would close it
+    /// later, and any solver could still take it.
+    #[tokio::test]
+    async fn a_dispute_that_cannot_be_closed_leaves_the_order_in_dispute() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER no_close BEFORE UPDATE ON disputes \
+             BEGIN SELECT RAISE(ABORT, 'injected dispute failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_cancel_action(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+        )
+        .await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::Locked.to_string());
     }
 
     /// A bond preimage that does not open can never be settled, so its slash can

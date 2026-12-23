@@ -827,6 +827,100 @@ mod handler_tests {
         }
     }
 
+    /// The same rule as in `admin_cancel`: the dispute closes with the order or
+    /// not at all.
+    #[tokio::test]
+    async fn a_dispute_that_cannot_be_closed_leaves_the_order_in_dispute() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER no_close BEFORE UPDATE ON disputes \
+             BEGIN SELECT RAISE(ABORT, 'injected dispute failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::Locked.to_string());
+    }
+
+    /// The seller's release out of this dispute hung, and the scheduler handed
+    /// it back. It takes such a release forward once LND shows the escrow
+    /// settled, but not when a solver settled it and still has to repeat the
+    /// ruling.
+    #[tokio::test]
+    async fn a_release_handed_back_before_does_not_overtake_the_ruling() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        for step in [
+            "UPDATE orders SET release_claimed_at = 1, release_prior_status = 'dispute'",
+            "CREATE TRIGGER no_slash BEFORE UPDATE OF slashed_reason ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slash failure'); END",
+        ] {
+            sqlx::query(step).execute(ctx.pool()).await.unwrap();
+        }
+        let event = admin_event(admin.public_key());
+        let ruling = ruling(order.id, false, true);
+
+        let failed = admin_settle_action_with_settle(
+            &ctx,
+            ruling.clone(),
+            &event,
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await;
+        assert!(failed.is_err());
+        // The scheduler, with LND showing the escrow settled.
+        let releases = crate::db::find_unmarked_release_claims(ctx.pool(), 600)
+            .await
+            .unwrap();
+        for release in releases {
+            crate::db::mark_release_settled(ctx.pool(), release.id)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DROP TRIGGER no_slash")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+
+        admin_settle_action_with_settle(&ctx, ruling, &event, &admin, &mut ln, async |_, _, _| {
+            Ok(())
+        })
+        .await
+        .expect("the ruling can be repeated");
+        let taker = Bond::by_id(ctx.pool(), taker.id).await.unwrap().unwrap();
+        assert!(taker.slashed_reason.is_some());
+    }
+
     /// The same rule as in `admin_cancel`: a bond preimage that does not open
     /// stops the ruling while the escrow is still held.
     #[tokio::test]
