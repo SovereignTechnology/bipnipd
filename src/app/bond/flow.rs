@@ -1705,6 +1705,31 @@ pub async fn expire_unpaid_maker_bonds(
     Ok(closed)
 }
 
+/// Mark a bond `Released` whose HTLC LND no longer holds. Returns whether this
+/// call moved the row.
+///
+/// Only the state, and only over an active one: a slash recorded since the
+/// caller read the row owns it, and a full-row write would erase that. A range
+/// maker bond with slashed slices is released too: its HTLC is gone, and the
+/// payout job ends the shares it can no longer fund.
+// Drop-when: 2027-03-01 (review: is this write conditional upstream?)
+pub(super) async fn mark_released_htlc_gone(
+    pool: &Pool<Sqlite>,
+    bond_id: Uuid,
+) -> Result<bool, MostroError> {
+    let released =
+        sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state IN (?, ?)")
+            .bind(BondState::Released.to_string())
+            .bind(Utc::now().timestamp())
+            .bind(bond_id)
+            .bind(BondState::Requested.to_string())
+            .bind(BondState::Locked.to_string())
+            .execute(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(released.rows_affected() == 1)
+}
+
 /// Subscriber callback for `InvoiceState::Canceled`: bond never locked
 /// (taker abandoned the invoice, LND auto-canceled on expiration, or
 /// the bond was cancelled by `release_bond` because another concurrent
@@ -1733,22 +1758,7 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
         return Ok(());
     }
 
-    // Only the state, and only over an active one: a slash recorded since the
-    // read above owns the row, and a full-row write would erase it. A range
-    // maker bond with slashed slices is released too: its HTLC is gone, and
-    // the payout job ends the shares it can no longer fund.
-    // Drop-when: 2027-03-01 (review: is this write conditional upstream?)
-    let released =
-        sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state IN (?, ?)")
-            .bind(BondState::Released.to_string())
-            .bind(Utc::now().timestamp())
-            .bind(bond.id)
-            .bind(BondState::Requested.to_string())
-            .bind(BondState::Locked.to_string())
-            .execute(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    if released.rows_affected() == 0 {
+    if !mark_released_htlc_gone(pool, bond.id).await? {
         return Ok(());
     }
 

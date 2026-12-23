@@ -8,7 +8,7 @@ use crate::db::{
 };
 use crate::lightning::LndConnector;
 use crate::nip33::{create_dispute_event_tags, new_dispute_event};
-use crate::util::{enqueue_order_msg, get_order, update_order_event};
+use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
 use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
@@ -266,6 +266,17 @@ pub async fn admin_cancel_action(
     let order_updated = update_order_event(my_keys, Status::CanceledByAdmin, &order)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // The solver's ruling is stored nowhere else, and the new status refuses a
+    // second one. So its slashes are written with the status, all or nothing:
+    // after an error here the order is still in dispute, and the same ruling
+    // can be sent again (an escrow that is already gone is accepted above).
+    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+    let ruling =
+        bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
+            .await?;
+    let mut tx = crate::db::begin_write(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     // Drop-when: MostroP2P/mostro#810 (upstream makes this write conditional)
     // Compare-and-swap the row against the status we read it in, not a
     // full-row write: a concurrent release/settle may have already moved
@@ -277,10 +288,11 @@ pub async fn admin_cancel_action(
         .bind(&order_updated.event_id)
         .bind(order.id)
         .bind(Status::Dispute.to_string())
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     if cas.rows_affected() == 0 {
+        let _ = tx.rollback().await;
         warn!(
             "Order {}: cancel lost the race to a concurrent transition; republishing the winning state and skipping bond resolution",
             order.id
@@ -290,56 +302,53 @@ pub async fn admin_cancel_action(
         // rather than report success for a cancel that never committed.
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
+    let ruling = ruling.record(&order, &mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    // We create a Message for cancel
+    let message = Message::new_order(
+        Some(order.id),
+        request_id,
+        msg.get_inner_message_kind().trade_index,
+        Action::AdminCanceled,
+        None,
+    );
+
+    let message = message
+        .as_json()
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     // The escrow is already refunded and the order already `CanceledByAdmin`
-    // by this point, so the notices are queued, as `admin_settle` does, and
-    // not sent from here: nothing may delay or skip the bond resolution
-    // below. A second admin cancel is rejected by the `Dispute` guard, and the
-    // sweep that closes finished ranges gives the maker the whole bond back
-    // when it finds no slash recorded on its second pass.
-    // Drop-when: 2027-03-01 (review: does upstream queue these too?)
-    for destination in [event.sender, seller_pubkey, buyer_pubkey] {
-        enqueue_order_msg(
-            request_id,
-            Some(order.id),
-            Action::AdminCanceled,
-            None,
-            destination,
-            msg.get_inner_message_kind().trade_index,
-        )
-        .await;
+    // by this point, so a relay hiccup on a notification must not abort the
+    // handler: an early return here skips the bond resolution below and
+    // strands every `Locked` bond with no retry path (a second admin cancel
+    // is rejected by the `Dispute` guard, and only range maker bonds have a
+    // reconciler). Delivery is best effort, mirroring `notify_bond_slashed`.
+    for (role, destination) in [
+        ("admin", event.sender),
+        ("seller", seller_pubkey),
+        ("buyer", buyer_pubkey),
+    ] {
+        if let Err(e) = send_dm(destination, my_keys, &message, None).await {
+            error!(
+                order_id = %order.id,
+                "admin_cancel: failed to notify the {role} of the cancellation: {e}"
+            );
+        }
     }
 
-    // Phase 2: apply the solver's `BondResolution` to the bond rows
-    // (release-by-default when absent). The buyer/seller pubkeys on
-    // the order row are immutable through the dispute cycle, so the
-    // original `order` snapshot is the right context for resolving
-    // sides to bonds. Slashed bonds have their hold invoices settled
-    // immediately; the recipient payout to the winning counterparty
-    // is still Phase 3's job.
+    // Phase 2: the part of the solver's `BondResolution` that needs LND.
+    // The slashed bonds are recorded by now and have their hold invoices
+    // settled immediately; every other bond is released (all of them when
+    // the payload is absent). The recipient payout to the winning
+    // counterparty is still Phase 3's job.
     // #768: notify each slashed party with a best-effort `BondSlashed`
     // forfeiture notice, mirroring the timeout-slash path. Only confirmed
     // slashes are returned, so a dropped settle never produces an untruthful
-    // notice and an idempotent retry never re-notifies.
-    match bond::apply_bond_resolution(
-        pool,
-        ln_client,
-        &order,
-        &bond_resolution,
-        BondSlashReason::LostDispute,
-    )
-    .await
-    {
-        Ok(slashed_rows) => {
-            for slashed in &slashed_rows {
-                bond::notify_bond_slashed(&order, slashed).await;
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                order_id = %order.id,
-                "admin_cancel: bond resolution apply failed: {}", e
-            );
-        }
+    // notice.
+    for slashed in bond::finish_bond_ruling(pool, ln_client, &order, ruling).await {
+        bond::notify_bond_slashed(&order, &slashed).await;
     }
 
     // Phase 6: a dispute resolution ends the range (no remainder is

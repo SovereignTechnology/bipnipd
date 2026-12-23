@@ -151,7 +151,8 @@ async fn admin_settle_action_with_settle(
     // path back: it strands every `Locked` bond on the order and skips the
     // buyer's payout. Every step from the dispute close onwards therefore logs
     // its failure and carries on. Two exits remain before the dispute close, the
-    // event update and the status write, and each says why it stays.
+    // event update and the write of the status with the ruling, and each says
+    // why it stays.
 
     // `?` survives here only because this cannot fail for `SettledHoldInvoice`:
     // `create_status_tags` has no arm for it, so `order_to_tags` returns `None`
@@ -165,6 +166,23 @@ async fn admin_settle_action_with_settle(
     // release_action). `?` stays: without this write `claim_order_payout` cannot
     // claim (it requires `settled-hold-invoice`), so carrying on would not pay
     // the buyer anyway, and the solver is better told.
+    //
+    // The solver's ruling is stored nowhere else, and the new status refuses a
+    // second one. So its slashes are written with the status, all or nothing:
+    // after an error here the order is still in dispute, and the same ruling
+    // can be sent again (`settle_seller_hold_invoice` accepts an escrow that is
+    // already settled).
+    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+    let ruling = bond::plan_bond_ruling(
+        pool,
+        &order_updated,
+        &bond_resolution,
+        BondSlashReason::LostDispute,
+    )
+    .await?;
+    let mut tx = crate::db::begin_write(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     let result = sqlx::query(
         "UPDATE orders SET status = ?, event_id = ?, hold_settled_at = ? \
              WHERE id = ? AND status = ?",
@@ -174,7 +192,7 @@ async fn admin_settle_action_with_settle(
     .bind(chrono::Utc::now().timestamp())
     .bind(order_updated.id)
     .bind(Status::Dispute.to_string())
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
@@ -188,6 +206,10 @@ async fn admin_settle_action_with_settle(
         );
         return Ok(());
     }
+    let ruling = ruling.record(&order_updated, &mut tx).await?;
+    tx.commit()
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
     // Close the dispute row and publish its resolution. Best effort by
     // construction: the helper logs each failure instead of returning, which is
@@ -240,43 +262,25 @@ async fn admin_settle_action_with_settle(
             ),
         }
     }
-    // Phase 2: apply the solver's `BondResolution` (release-by-default
-    // when absent, otherwise slash the flagged sides). Slashed bonds
-    // have their hold invoices settled immediately; the recipient
-    // payout (asking the winning counterparty for a bolt11,
-    // `send_payment`, retries, forfeiture on the long-stop window) is
-    // still Phase 3's job.
+    // Phase 2: the part of the solver's `BondResolution` that needs LND.
+    // The slashed bonds are recorded by now and have their hold invoices
+    // settled immediately; every other bond is released (all of them when
+    // the payload is absent). The recipient payout (asking the winning
+    // counterparty for a bolt11, `send_payment`, retries, forfeiture on
+    // the long-stop window) is still Phase 3's job.
     // #768: notify each slashed party with a best-effort `BondSlashed`
     // forfeiture notice, mirroring the timeout-slash path. Only confirmed
     // slashes are returned, so a dropped settle never produces an untruthful
-    // notice and an idempotent retry never re-notifies.
-    match bond::apply_bond_resolution(
-        pool,
-        ln_client,
-        &order_updated,
-        &bond_resolution,
-        BondSlashReason::LostDispute,
-    )
-    .await
-    {
-        Ok(slashed_rows) => {
-            for slashed in &slashed_rows {
-                bond::notify_bond_slashed(&order_updated, slashed).await;
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                order_id = %order_updated.id,
-                "admin_settle: bond resolution apply failed: {}", e
-            );
-        }
+    // notice.
+    for slashed in bond::finish_bond_ruling(pool, ln_client, &order_updated, ruling).await {
+        bond::notify_bond_slashed(&order_updated, &slashed).await;
     }
 
     // Phase 6: a dispute resolution ends the range (no remainder is
     // republished), so resolve the maker bond at close — settle the parent
     // HTLC once and refund the unslashed remainder if any slice was slashed,
     // otherwise release. A no-op for non-range maker bonds (already handled
-    // inline by `apply_bond_resolution`) and for orders with no maker bond.
+    // inline by `finish_bond_ruling`) and for orders with no maker bond.
     if let Err(e) = bond::resolve_range_maker_bond_at_close(pool, ln_client, &order_updated).await {
         tracing::warn!(
             order_id = %order_updated.id,
