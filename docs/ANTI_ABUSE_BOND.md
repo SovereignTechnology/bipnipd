@@ -973,13 +973,13 @@ or a legacy admin client):
       of them stands: the order is still in `dispute`, every bond is still
       `Locked`, and the solver can send the same resolution again (a trade
       hold invoice that is already settled or gone is accepted then). The
-      dispute is closed only after this write. Over Nostr the solver gets no
-      reply to a write that failed: the log names the order that waits for its
-      resolution again. One exception: if the seller's release of the order was
-      handed back earlier, the scheduler finds the settled escrow and takes
-      that release forward, and the resolution is lost. A
-      row that already left `Locked` is not touched and nothing is settled
-      for it; this is logged as an error.
+      dispute is closed in the same write, and nothing is published before it.
+      Over Nostr the solver gets no reply to a write that failed: the log names
+      the order that waits for its resolution again. A release by the seller
+      that was handed back earlier is withdrawn before the settle, so that the
+      scheduler does not take it forward meanwhile. A row that already left
+      `Locked` is not touched and nothing is settled for it; this is logged as
+      an error.
    2. **Settle the bond hold invoice** (`finish_bond_ruling`) via
       `settle_hold_invoice(preimage)`. This claims the bonded sats into
       Mostro's wallet at slash time. LND's idempotent "already settled"
@@ -1060,7 +1060,7 @@ sats are already in Mostro's wallet.
 - Non-admin sending `BondResolution` → rejected before processing.
 - A slash that cannot be recorded → the handler fails, the order is still
   in `dispute` and every bond still `Locked`; the repeated resolution
-  slashes. Both handlers record the slashes before they close the dispute.
+  slashes. The same holds for a dispute row that cannot be closed.
 - A bond preimage that does not open → the handler fails before the escrow is
   settled or cancelled.
 - Confirmed slash → `finish_bond_ruling` returns the slashed row(s) and

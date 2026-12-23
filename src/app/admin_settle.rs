@@ -1,6 +1,6 @@
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
-use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::dispute::{close_dispute_after_resolution, record_dispute_outcome};
 use crate::db::{
     ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
@@ -140,6 +140,12 @@ async fn admin_settle_action_with_settle(
         }
     }
 
+    // A release of this order that was handed back must not go ahead of the
+    // ruling once the escrow is settled.
+    if !crate::db::withdraw_release_claim(pool, order.id).await? {
+        return Err(MostroCantDo(CantDoReason::InvalidOrderStatus));
+    }
+
     // Settle seller hold invoice. Still aborts, because on the failures that
     // actually happen here — LND unreachable, invoice in the wrong state —
     // nothing has moved and the order stays `Dispute` for a retry. Not a
@@ -174,13 +180,10 @@ async fn admin_settle_action_with_settle(
     // the buyer anyway.
     //
     // The solver's ruling is stored nowhere else, and the new status refuses a
-    // second one. So its slashes are written with the status, all or nothing:
-    // after an error here the order is still in dispute, and the same ruling
-    // can be sent again.
-    // One exception: when the seller's release of this order was handed back
-    // (`crate::db::hand_back_release_claim`), the scheduler sees the settled
-    // escrow, takes that release forward, and the ruling is lost.
-    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+    // second one. So its slashes and the end of the dispute are written with the
+    // status, all or nothing: after an error here the order is still in dispute,
+    // and the same ruling can be sent again.
+    // Drop-when: 2027-03-01 (review: does upstream write them together by then?)
     let mut tx = crate::db::begin_write(pool)
         .await
         .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
@@ -211,14 +214,16 @@ async fn admin_settle_action_with_settle(
         .record(&order_updated, &mut tx)
         .await
         .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
+    record_dispute_outcome(&mut tx, order_updated.id, DisputeStatus::Settled)
+        .await
+        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
     tx.commit()
         .await
         .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
 
-    // Close the dispute row and publish its resolution. Best effort by
-    // construction: the helper logs each failure instead of returning, which is
-    // what this position past the settle requires. A failed row write leaves
-    // the dispute open with nothing to close it later: #1086.
+    // Publish the end of the dispute. Best effort by construction: the helper
+    // logs each failure instead of returning, which is what this position past
+    // the settle requires.
     close_dispute_after_resolution(
         ctx,
         &order_updated,

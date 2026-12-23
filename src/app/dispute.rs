@@ -11,7 +11,7 @@ use nostr_sdk::prelude::*;
 use std::str::FromStr;
 
 use mostro_core::db::Crud;
-use sqlx::{Pool, Sqlite};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 use uuid::Uuid;
 
 /// Publishes a dispute event to the Nostr network.
@@ -280,7 +280,28 @@ pub async fn dispute_action(
     Ok(())
 }
 
-/// Closes a dispute once the order it belongs to has been resolved.
+/// Write how a solver's ruling ends the dispute, in the transaction that moves the
+/// order and records the ruling. A dispute that closed before could not be taken
+/// over should the ruling have to be repeated, and one left open afterwards would
+/// have nothing to close it. [`close_dispute_after_resolution`] publishes it after
+/// the commit.
+// Drop-when: MostroP2P/mostro#1086 (upstream then closes a dispute left open)
+pub(crate) async fn record_dispute_outcome(
+    conn: &mut SqliteConnection,
+    order_id: Uuid,
+    outcome: DisputeStatus,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE disputes SET status = ? WHERE order_id = ?")
+        .bind(outcome.to_string())
+        .bind(order_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Closes a dispute once the order it belongs to has been resolved. The row of a
+/// dispute a solver decided is closed already ([`record_dispute_outcome`]); then
+/// this publishes it.
 ///
 /// This is a best-effort operation: if the dispute update or event publishing fails,
 /// errors are logged but not propagated, since the primary order operation has already
@@ -326,9 +347,14 @@ pub async fn close_dispute_after_resolution(
         // Clone solver_pubkey before update, as dispute.update() consumes the struct
         let solver_pubkey_opt = dispute.solver_pubkey.clone();
 
-        dispute.status = new_status.to_string();
-
-        if let Err(e) = dispute.update(pool).await {
+        // A solver's ruling has written the row already (`record_dispute_outcome`).
+        let written = if dispute.status == new_status.to_string() {
+            Ok(dispute)
+        } else {
+            dispute.status = new_status.to_string();
+            dispute.update(pool).await
+        };
+        if let Err(e) = written {
             tracing::error!(
                 "Failed to update dispute {} status after {}: {}",
                 dispute_id,

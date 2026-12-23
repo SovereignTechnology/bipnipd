@@ -2,12 +2,12 @@ use std::str::FromStr;
 
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
-use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::dispute::{close_dispute_after_resolution, record_dispute_outcome};
 use crate::db::{
     ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
 use crate::lightning::LndConnector;
-use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
+use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use tracing::{error, info, warn};
@@ -236,16 +236,12 @@ pub async fn admin_cancel_action(
         }
     }
 
-    // We publish a new replaceable kind nostr event with the status updated
-    // and update on local database the status and new event id.
-    let order_updated = update_order_event(my_keys, Status::CanceledByAdmin, &order)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     // The solver's ruling is stored nowhere else, and the new status refuses a
-    // second one. So its slashes are written with the status, all or nothing:
-    // after an error here the order is still in dispute, and the same ruling
-    // can be sent again (an escrow that is already gone is accepted above).
-    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+    // second one. So its slashes and the end of the dispute are written with the
+    // status, all or nothing: after an error here the order is still in dispute,
+    // and the same ruling can be sent again (an escrow that is already gone is
+    // accepted above).
+    // Drop-when: 2027-03-01 (review: does upstream write them together by then?)
     let mut tx = crate::db::begin_write(pool)
         .await
         .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
@@ -255,9 +251,8 @@ pub async fn admin_cancel_action(
     // the order (buyer paid, escrow settled) between the dispute check and
     // here. `crud::update` would silently overwrite that transition and the
     // escrow/bonds would be resolved against a stale snapshot.
-    let cas = sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
-        .bind(&order_updated.status)
-        .bind(&order_updated.event_id)
+    let cas = sqlx::query("UPDATE orders SET status = ? WHERE id = ? AND status = ?")
+        .bind(Status::CanceledByAdmin.to_string())
         .bind(order.id)
         .bind(Status::Dispute.to_string())
         .execute(&mut *tx)
@@ -266,10 +261,9 @@ pub async fn admin_cancel_action(
     if cas.rows_affected() == 0 {
         let _ = tx.rollback().await;
         warn!(
-            "Order {}: cancel lost the race to a concurrent transition; republishing the winning state and skipping bond resolution",
+            "Order {}: cancel lost the race to a concurrent transition; skipping bond resolution",
             order.id
         );
-        crate::util::republish_winning_state_after_cas_miss(pool, my_keys, order.id).await;
         // The cancel did not happen: say so, as the pending-order cancel does,
         // rather than report success for a cancel that never committed.
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
@@ -278,51 +272,64 @@ pub async fn admin_cancel_action(
         .record(&order, &mut tx)
         .await
         .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
+    record_dispute_outcome(&mut tx, order.id, DisputeStatus::SellerRefunded)
+        .await
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
     tx.commit()
         .await
         .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
 
-    // Close the dispute row and publish its resolution, best effort. Only now:
-    // a closed dispute cannot be taken over, so while the ruling may still have
-    // to be repeated, the dispute stays open.
+    // From here on the ruling stands and a second admin cancel is refused by the
+    // `Dispute` guard above, so no failure below may end the handler: the bonds
+    // still have to be settled and released.
+
+    // Publish the canceled order and save the new event id. Only now: relays must
+    // not show a canceled order while it is still in dispute.
+    match update_order_event(my_keys, Status::CanceledByAdmin, &order).await {
+        Ok(published) => {
+            let saved = sqlx::query("UPDATE orders SET event_id = ? WHERE id = ?")
+                .bind(published.event_id)
+                .bind(order.id)
+                .execute(pool)
+                .await;
+            if let Err(e) = saved {
+                error!(
+                    order_id = %order.id,
+                    "admin_cancel: could not save the id of the published event: {e}"
+                );
+            }
+        }
+        Err(e) => {
+            error!(
+                order_id = %order.id,
+                "admin_cancel: could not publish the canceled order; queued for republish: {e}"
+            );
+            crate::util::mark_orderbook_publish_failed(order.id);
+        }
+    }
+
+    // Publish the end of the dispute, best effort.
     close_dispute_after_resolution(
         ctx,
-        &order_updated,
+        &order,
         DisputeStatus::SellerRefunded,
         my_keys,
         "admin cancel",
     )
     .await;
 
-    // We create a Message for cancel
-    let message = Message::new_order(
-        Some(order.id),
-        request_id,
-        msg.get_inner_message_kind().trade_index,
-        Action::AdminCanceled,
-        None,
-    );
-
-    let message = message
-        .as_json()
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    // The escrow is already refunded and the order already `CanceledByAdmin`
-    // by this point, so a relay hiccup on a notification must not abort the
-    // handler: an early return here skips the bond resolution below and
-    // strands every `Locked` bond with no retry path (a second admin cancel
-    // is rejected by the `Dispute` guard, and only range maker bonds have a
-    // reconciler). Delivery is best effort, mirroring `notify_bond_slashed`.
-    for (role, destination) in [
-        ("admin", event.sender),
-        ("seller", seller_pubkey),
-        ("buyer", buyer_pubkey),
-    ] {
-        if let Err(e) = send_dm(destination, my_keys, &message, None).await {
-            error!(
-                order_id = %order.id,
-                "admin_cancel: failed to notify the {role} of the cancellation: {e}"
-            );
-        }
+    // Queued, as in `admin_settle`: the queue sends a notice again when a relay
+    // fails, and none of them holds up the bonds.
+    for destination in [event.sender, seller_pubkey, buyer_pubkey] {
+        enqueue_order_msg(
+            request_id,
+            Some(order.id),
+            Action::AdminCanceled,
+            None,
+            destination,
+            msg.get_inner_message_kind().trade_index,
+        )
+        .await;
     }
 
     // Phase 2: the part of the solver's `BondResolution` that needs LND.

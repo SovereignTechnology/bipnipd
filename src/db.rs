@@ -1688,6 +1688,26 @@ pub async fn hand_back_release_claim(
     Ok(result.rows_affected() == 1)
 }
 
+/// A solver is about to settle the escrow of a disputed order, so a release of it
+/// that was handed back ([`hand_back_release_claim`]) is over. Left in place, it
+/// would be taken forward as soon as LND shows the escrow settled
+/// ([`mark_release_settled`]), and the order closed without the solver's ruling,
+/// should that still have to be repeated. False when the order is no longer in
+/// dispute.
+pub async fn withdraw_release_claim(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE orders SET release_claimed_at = NULL WHERE id = ? AND status = 'dispute'",
+    )
+    .bind(order_id)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// The release's own settle returned: write `hold_settled_at` and, if the
 /// scheduler handed the claim back while the settle was still running, take
 /// the order forward to `settled-hold-invoice` again. The escrow is settled
@@ -5986,6 +6006,40 @@ mod tests {
         assert_eq!(status, "settled-hold-invoice");
         assert!(marker.is_some());
         assert!(!found(pool.clone()).await.contains(&handed));
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_claim_is_not_taken_forward() {
+        let pool = setup_orders_db().await.unwrap();
+        let disputed = uuid::Uuid::new_v4();
+        let releasing = uuid::Uuid::new_v4();
+        for id in [disputed, releasing] {
+            insert_unmarked_claim(&pool, id, Some(3600), Some("dispute")).await;
+        }
+        assert!(super::hand_back_release_claim(&pool, disputed, 600)
+            .await
+            .unwrap());
+
+        assert!(super::withdraw_release_claim(&pool, disputed)
+            .await
+            .unwrap());
+        assert!(
+            !super::withdraw_release_claim(&pool, releasing)
+                .await
+                .unwrap(),
+            "its release has taken the order out of the dispute"
+        );
+
+        let found = super::find_unmarked_release_claims(&pool, 600)
+            .await
+            .unwrap();
+        assert_eq!(
+            found.iter().map(|o| o.id).collect::<Vec<_>>(),
+            vec![releasing]
+        );
+        assert!(!super::mark_release_settled(&pool, disputed).await.unwrap());
+        assert_eq!(status_and_marker(&pool, disputed).await.0, "dispute");
+        assert!(super::mark_release_settled(&pool, releasing).await.unwrap());
     }
 
     #[tokio::test]
