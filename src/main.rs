@@ -18,6 +18,9 @@ pub mod sealed; // bipnip: hold-invoice preimages sealed at rest
 pub mod spam_gate;
 pub mod util;
 
+#[cfg(test)]
+mod fuzz_tests;
+
 /// Convenience alias mirroring the one `nostr` (pre-0.45) used to re-export
 /// via `nostr_sdk::prelude::*`; nostr 0.45 dropped it, so it's recreated here
 /// for the crate root and pulled into other modules via `use crate::Result;`.

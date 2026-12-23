@@ -1,0 +1,50 @@
+# Short fuzz smoke: bond math, node share, fiat->sats, dev fee and horizon
+# boundaries (src/fuzz_tests.rs, wired under cfg(test) in src/main.rs).
+# Nightly + dispatch + PRs touching the target or the math/util paths.
+# Actions pinned by SHA; read-only token.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "47 7 * * *"
+  pull_request:
+    paths:
+      - ".github/workflows/fuzz.yml"
+      - "src/fuzz_tests.rs"
+      - "src/main.rs"
+      - "src/util.rs"
+      - "src/app/bond/**"
+      - "src/config.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
+  workflow_dispatch:
+
+concurrency:
+  group: fuzz-${{ github.event_name == 'schedule' && 'schedule-' || '' }}${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fuzz-math:
+    name: cargo test fuzz_
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Install protobuf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with: { cache-on-failure: true }
+      - name: cargo test --bin mostrod fuzz_
+        run: cargo test --locked --bin mostrod fuzz_
