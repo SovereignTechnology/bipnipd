@@ -2107,9 +2107,14 @@ pub async fn update_user_trade_index(
         return Err(MostroCantDo(CantDoReason::InvalidTradeIndex));
     }
 
+    // Never lowered: a message without an index counts as 0, and a lower number would let used
+    // trade keys back in. A second order under an index counted here does not get this far:
+    // `check_trade_index` refuses it, and messages are handled one at a time. The next trade key
+    // of a range order (`app::release`) is not counted, so its index is accepted once more.
+    // Drop-when: 2027-03-01 (review: does upstream still let this go down?)
     let result = sqlx::query(
         r#"
-            UPDATE users SET last_trade_index = ?1 WHERE pubkey = ?2
+            UPDATE users SET last_trade_index = MAX(last_trade_index, ?1) WHERE pubkey = ?2
         "#,
     )
     .bind(trade_index)
@@ -6512,6 +6517,27 @@ mod tests {
 
         let result = super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), -1).await;
         assert!(result.is_err(), "Should reject negative trade index");
+    }
+
+    #[tokio::test]
+    async fn test_update_user_trade_index_never_goes_back() {
+        let pool = setup_users_db().await.unwrap();
+        insert_test_user(&pool, VALID_PUBKEY).await;
+
+        // 0 stands for a message without an index.
+        for (sent, kept) in [(5, 5), (0, 5), (3, 5), (5, 5), (6, 6)] {
+            let result =
+                super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), sent).await;
+            assert!(result.unwrap(), "Should return true for existing user");
+
+            let idx: (i64,) =
+                sqlx::query_as("SELECT last_trade_index FROM users WHERE pubkey = ?1")
+                    .bind(VALID_PUBKEY)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(idx.0, kept, "after index {sent}");
+        }
     }
 
     #[tokio::test]

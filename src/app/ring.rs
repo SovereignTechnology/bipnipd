@@ -33,7 +33,8 @@
 //! reported one, and not one another member reported). Otherwise the bond is taken and owed to
 //! the member it should have opened to, who claims it with an invoice. So a member's word alone
 //! never takes another member's bond, and a member that opened is safe from a neighbour that
-//! denies it. While the node cannot be asked, nothing is decided.
+//! denies it. While the node cannot be asked, nothing is decided, and the ring closes only once
+//! the node has settled every bond that is taken.
 //!
 //! What the instance vouches for is small on purpose. Members check the roster, every binding in
 //! it and every commit themselves, and a channel counts only when the member it was opened to
@@ -1023,11 +1024,20 @@ async fn judge(
         if kept {
             liquidity_bond::release(pool, node, bond.id).await?;
         } else {
+            // Whether it was taken is read from the row (`bonds_decided`, `close`): the node may
+            // settle it only later.
             liquidity_bond::slash(pool, node, bond.id, &next.identity, &next.trade_pubkey, now)
                 .await?;
         }
     }
     Ok(())
+}
+
+/// True once it is certain how every bond of a ring ended (a ring may have none). Members are
+/// told whose bond was taken only then, and only once.
+async fn bonds_decided(pool: &SqlitePool, id: Uuid) -> Result<bool, MostroError> {
+    let bonds = liquidity_bond::of_order(pool, RING, id).await?;
+    Ok(bonds.iter().all(|bond| bond.is_decided()))
 }
 
 /// Lets go every bond of a ring that is still held, now. Best effort: a bond the node could not
@@ -1239,7 +1249,8 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str) -> Result<bool, MostroErro
         .collect();
     let ring = row.ring()?;
     // This instance's account of each edge, for announced rings: opened when the receiver
-    // confirmed it or the bond came back, missing otherwise.
+    // confirmed it or the bond was given back, missing otherwise. A bond with a recipient was
+    // to be taken: the channel was missing, even if the payment had gone back by then.
     if ring.terms.announce {
         let now = now();
         for (place, member) in members.iter().enumerate() {
@@ -1247,7 +1258,8 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str) -> Result<bool, MostroErro
             let bond = bonds
                 .iter()
                 .find(|bond| bond.payer_identity == member.identity);
-            let opened = member.edge_verified || bond.is_some_and(|bond| !bond.was_taken());
+            let opened =
+                member.edge_verified || bond.is_some_and(|bond| bond.recipient_identity.is_none());
             let decided = liquidity_outcome::Decided {
                 deal: Deal::Ring,
                 subject: ring.id(),
@@ -1498,8 +1510,8 @@ async fn ids(
 /// 1. rings whose slots did not fill before their expiry become `expired`, and the members that
 ///    had joined are told;
 /// 2. rings whose window has ended are closed as `partial`, and every member is told which
-///    channels were confirmed (the channels that were opened stand); a ring with bonds is left
-///    to [`bond_pass`], which decides its bonds first;
+///    channels were confirmed (the channels that were opened stand); a ring with bonds only once
+///    [`bond_pass`] has decided them and the node has settled those that are taken;
 /// 3. order events that are behind are brought up to date, stopping at the first failure.
 async fn housekeeping_pass_with<F, Fut>(
     pool: &SqlitePool,
@@ -1534,7 +1546,7 @@ where
     )
     .await?;
     for id in overdue {
-        if liquidity_bond::of_order(pool, RING, id).await?.is_empty() {
+        if bonds_decided(pool, id).await? {
             close(pool, id, PARTIAL).await?;
         }
     }
@@ -1565,7 +1577,8 @@ where
 ///
 /// 1. rings collecting bonds are brought forward ([`bonding_step`]);
 /// 2. rings with bonds whose window has ended have each bond decided ([`judge`]) and are then
-///    closed; if the node cannot be asked, the ring stays open until it can;
+///    closed; if the node cannot be asked, or does not confirm a settle, the ring stays open
+///    until it does;
 /// 3. a bond still held on a ring that is over is let go (a safety net: it errs towards the
 ///    member that paid);
 /// 4. node calls still owed and payouts are moved on (`liquidity_bond::housekeeping`).
@@ -1617,7 +1630,9 @@ async fn bond_pass(
             }
         }
         judge(pool, node, id, now).await?;
-        close(pool, id, PARTIAL).await?;
+        if bonds_decided(pool, id).await? {
+            close(pool, id, PARTIAL).await?;
+        }
     }
 
     let rows = sqlx::query(
@@ -2658,6 +2673,16 @@ mod tests {
         }
     }
 
+    /// This instance's account of the channel `opener` owed the next member.
+    async fn outcome_of(ctx: &AppContext, ring: &Ring, opener: &Party) -> String {
+        sqlx::query_scalar("SELECT result FROM liquidity_outcomes WHERE subject = ? AND node_a = ?")
+            .bind(ring.id())
+            .bind(node_of(opener))
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap()
+    }
+
     fn claim_with(ring_id: String, invoice: &str) -> Option<RingPayload> {
         Some(RingPayload::Invoice(RingInvoice {
             ring_id,
@@ -3018,6 +3043,64 @@ mod tests {
                 bond.recipient_identity,
                 Some(owed.identity.public_key().to_hex())
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_channel_stays_missing_when_the_bonds_payment_had_gone_back() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+        // a opens, which the graph shows. b does not, and there is nothing left to take from it.
+        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        node.announce(&node_of(a), &node_of(b), 2_000_000, &outpoint(1));
+        node.time_out(&bond_hash(b).await);
+        bonds_pass(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::RELEASED; 2]
+        );
+        assert!(closed_of(a).await.slashed.is_empty());
+        assert_eq!(outcome_of(&ctx, &ring, a).await, "opened");
+        assert_eq!(outcome_of(&ctx, &ring, b).await, "missing");
+    }
+
+    #[tokio::test]
+    async fn a_ring_closes_once_the_node_has_settled_every_bond_it_takes() {
+        // The node settles it later, or the payment has gone back by then.
+        for settled in [true, false] {
+            let ctx = ctx().await;
+            let parties = [Party::bonded(), Party::new()];
+            let (id, ring, _) = bonded(&ctx, &parties).await;
+            let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+            report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+            report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+
+            // The verdict falls, and the node does not answer the settle: whether b's bond is
+            // taken is not known yet, so nobody is told anything.
+            let end = ring.window_ends_at();
+            let unsure = MockNode::new();
+            unsure.set_settle_unanswered(true);
+            bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+            pass_at(&ctx, end).await;
+            assert_eq!(status(&ctx, id).await, OPEN);
+            assert_eq!(a.count(Action::RingClosed).await, 0);
+
+            if !settled {
+                testing::shared().time_out(&bond_hash(b).await);
+            }
+            bonds_pass(&ctx, end).await;
+            // No node call is owed any more, so only the pass without a node can end the ring.
+            assert!(!bond_work(ctx.pool()).await.unwrap());
+            pass_at(&ctx, end).await;
+            assert_eq!(status(&ctx, id).await, PARTIAL);
+            let closed = closed_of(a).await;
+            assert_eq!(closed.slashed, if settled { vec![1] } else { vec![] });
+            assert_eq!(closed.owed_a_bond(&ring, 0), settled);
+            assert_eq!(outcome_of(&ctx, &ring, b).await, "missing");
         }
     }
 

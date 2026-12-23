@@ -161,6 +161,19 @@ async fn check_trade_index(
     // If user is present, we check the trade index and signature
     match is_user_present(pool, event.identity.to_string()).await {
         Ok(user) => {
+            // Trade keys count from 1. A lower index would let a used trade key back in.
+            // Drop-when: 2027-03-01 (review: does upstream still accept it from a known user?)
+            if event.identity != event.sender && matches!(message_kind.trade_index, Some(..=0)) {
+                tracing::info!("Invalid trade index");
+                manage_errors(
+                    MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex),
+                    msg.clone(),
+                    event.clone(),
+                    &message_kind.action,
+                )
+                .await;
+                return Err(MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex));
+            }
             if let index @ 1.. = message_kind.trade_index() {
                 // Inner-tuple signature is already decoded by unwrap_message.
                 let sig = event.signature.ok_or_else(|| {
@@ -2321,6 +2334,43 @@ mod tests {
 
             let result = check_trade_index(&ctx, &event, &message).await;
             assert!(result.is_ok());
+        }
+
+        #[tokio::test]
+        async fn known_user_with_an_explicit_index_below_one_is_rejected_and_told() {
+            let ctx = create_migrated_ctx().await;
+            for index in [0, -1] {
+                let event = create_test_unwrapped_message();
+                insert_user(&ctx, &event.identity, 5).await;
+                let message =
+                    Message::new_order(None, Some(1), Some(index), Action::NewOrder, None);
+
+                let result = check_trade_index(&ctx, &event, &message).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex))
+                    ),
+                    "index {index}: {result:?}"
+                );
+                assert_eq!(
+                    cant_do_reasons_for(&event.sender).await,
+                    vec![CantDoReason::InvalidTradeIndex],
+                    "index {index}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn known_full_privacy_user_may_send_index_zero() {
+            let ctx = create_migrated_ctx().await;
+            let mut event = create_test_unwrapped_message();
+            event.identity = event.sender;
+            insert_user(&ctx, &event.identity, 5).await;
+            let message = create_test_message(Action::NewOrder, Some(0));
+
+            let result = check_trade_index(&ctx, &event, &message).await;
+            assert!(result.is_ok(), "{result:?}");
         }
 
         #[tokio::test]

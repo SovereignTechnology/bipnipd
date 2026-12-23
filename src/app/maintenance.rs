@@ -9,6 +9,7 @@
 
 use crate::app::bond::types::BondState;
 use crate::app::daemon_state;
+use crate::app::liquidity_bond;
 use mostro_core::error::MostroError::{self, MostroInternalErr};
 use mostro_core::error::ServiceError;
 use mostro_core::prelude::{Action, Status};
@@ -250,6 +251,7 @@ pub struct DrainCounters {
     /// payment to a Lightning address the new node can make just as well.
     pub inflight_dev_fees: u32,
     /// D — bond hold invoices still open (`requested` / `locked`).
+    /// bipnip: and the bonds on liquidity orders that still need the node.
     pub open_bonds: u32,
     /// E — slashed-bond payouts in flight (`pending-payout` with a
     /// `payout_payment_hash`): `run_bond_payout_cycle` reconciles that hash
@@ -417,6 +419,7 @@ pub async fn drain_counters(pool: &SqlitePool) -> Result<DrainCounters, MostroEr
         )
         .await?,
         // D is exactly `BondState::holds_htlc()`; keep the two in sync.
+        // bipnip: and the bonds on liquidity orders, which are hold invoices on this node too.
         open_bonds: count(
             pool,
             "SELECT COUNT(*) FROM bonds WHERE hash IS NOT NULL AND state IN (?1, ?2, ?3)",
@@ -426,7 +429,8 @@ pub async fn drain_counters(pool: &SqlitePool) -> Result<DrainCounters, MostroEr
                 BondState::PendingSettle.to_string(),
             ],
         )
-        .await?,
+        .await?
+            + liquidity_bond::open_count(pool).await?,
         // E is the bond twin of B: only a payout already dispatched is
         // tracked on the old node.
         pending_bond_payouts: count(
@@ -988,6 +992,56 @@ mod tests {
                 .as_deref(),
             Some("02bb")
         );
+    }
+
+    /// bipnip: a bond on a liquidity order counts while our node holds or owes something for it,
+    /// and a finished one never keeps the daemon off another node.
+    #[tokio::test]
+    async fn a_liquidity_bond_blocks_a_node_switch_only_while_it_needs_the_node() {
+        use crate::app::liquidity_bond::{
+            CLAIMED, FORFEITED, LOCKED, PAID, RELEASED, REQUESTED, SLASHED,
+        };
+        for (state, node_done, open) in [
+            (REQUESTED, true, true),
+            (LOCKED, true, true),
+            // The node still has to cancel it, or to settle it.
+            (RELEASED, false, true),
+            (SLASHED, false, true),
+            (CLAIMED, true, true),
+            (RELEASED, true, false),
+            // Settled and not claimed yet: any node can pay it on.
+            (SLASHED, true, false),
+            (PAID, true, false),
+            (FORFEITED, true, false),
+        ] {
+            let pool = pool().await;
+            sqlx::query(
+                "INSERT INTO liquidity_bonds (id, kind, order_id, payer_identity, \
+                 payer_trade_pubkey, amount_sat, payment_hash, preimage, invoice, state, \
+                 node_done, created_at) \
+                 VALUES ('bond', 'lease', 'offer', 'buyer', 'trade', 1000, 'hash', '', '', \
+                 ?1, ?2, 0)",
+            )
+            .bind(state)
+            .bind(node_done)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let counters = drain_counters(&pool).await.unwrap();
+            assert_eq!(
+                counters.open_bonds,
+                u32::from(open),
+                "{state}, node_done = {node_done}"
+            );
+            node_identity_guard(&pool, "02aa", false).await.unwrap();
+            let decision = node_identity_guard(&pool, "02bb", false).await.unwrap();
+            assert_eq!(
+                decision.allows_boot(),
+                !open,
+                "{state}, node_done = {node_done}"
+            );
+        }
     }
 
     #[tokio::test]

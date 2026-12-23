@@ -60,6 +60,7 @@ the switch:
 | B. In‑flight buyer payouts | `orders.payout_payment_hash IS NOT NULL AND status = 'settled-hold-invoice'` | `job_reconcile_inflight_payouts` tracks the hash on the node that sent it. Same predicate as `find_inflight_payouts` (`src/db.rs`); a subset of A, reported separately for visibility |
 | C. In‑flight dev fees | `orders.dev_fee_paid = 0 AND dev_fee_payment_hash IS NOT NULL` | `job_process_dev_fee_payment` sets the marker while it claims/sends and clears it on failure; only that window tracks a payment on the node. A merely unpaid dev fee is an outgoing payment to a Lightning address the new node makes just as well, so it is **not** counted (found in the regtest dry run: the address is mainnet‑only, the fee can never be paid there, and counting it blocked `drained` forever) |
 | D. Open bond hold invoices | `bonds.hash IS NOT NULL AND state IN ('requested','locked')` | maker/taker bond hold invoices (`src/app/bond/flow.rs`) |
+| D, continued. Bonds on liquidity orders | `liquidity_bonds.state IN ('requested','locked','claimed') OR node_done = 0` | hold invoices and payouts of lease and ring bonds (`src/app/liquidity_bond.rs`), added to `open_bonds`. `node_done = 0` is a cancel or a settle the node still owes. A taken bond that waits for its recipient's invoice is out: it is settled, and the payout can be sent from any node (as in E) |
 | E. In‑flight bond payouts | `bonds.state = 'pending-payout' AND payout_payment_hash IS NOT NULL` | `run_bond_payout_cycle` (`src/app/bond/payout.rs`) reconciles the hash with `track_payment_v2` on the node that sent it. A `pending-payout` bond still waiting for the winner's invoice is out: its HTLC was settled at slash time and the payout can be sent from any node (the bond twin of B) |
 
 Predicate notes, verified against the schema and jobs:
@@ -290,7 +291,7 @@ Implementation lands in `src/rpc/service.rs` next to the existing handlers.
 constructor takes it (called from `main.rs`).
 
 The counters are one SQL function `drain_counters(pool) -> DrainCounters` in
-`src/app/maintenance.rs`, six `SELECT COUNT(*)` statements using the
+`src/app/maintenance.rs`, seven `SELECT COUNT(*)` statements using the
 predicates in §1.3 literally. `drained` is `A+B+C+D+E == 0`; `pending_orders`
 is reported but not part of `drained` because pending orders hold no escrow.
 
@@ -598,6 +599,18 @@ done **before** enabling `allow_node_change`, with the daemon stopped:
    zero the guard accepts the change without the override; set
    `allow_node_change = true` only if a row could not be closed and the
    operator knowingly leaves it unresolved.
+
+Bonds on liquidity orders (table `liquidity_bonds`) are not closed by hand.
+They still count, so start with `allow_node_change = true`: the daemon ends
+the ones the new node does not know as `released`, and the old node's HTLCs
+refund the payers at expiry. Two kinds need a look before that start:
+
+- `claimed`: the new node will pay them. Ask the recipient whether the old one
+  already did, and if so set the row to `paid`.
+- `slashed` with `node_done = 0`: the old node may have collected the bond
+  without the daemon hearing of it. Ask the payer whether the payment went
+  through. If it did, set `node_done = 1`: the recipient is then told, and the
+  new node pays the claim. If it did not, leave the row.
 
 A daemon‑side `ForceCloseOrder` RPC that updates the row without a node call
 would make step 3 safer. It is deliberately **not** part of this spec; it can

@@ -319,6 +319,16 @@ impl Bond {
     pub fn was_taken(&self) -> bool {
         matches!(self.state.as_str(), SLASHED | CLAIMED | PAID | FORFEITED)
     }
+
+    /// True once it is certain how the bond ended: given back, or settled by the node. While the
+    /// node still has to settle it, its payment may turn out to have gone back.
+    pub fn is_decided(&self) -> bool {
+        match self.state.as_str() {
+            REQUESTED | LOCKED => false,
+            SLASHED => self.node_done,
+            _ => true,
+        }
+    }
 }
 
 /// A `SELECT` of every column [`read`] wants, with `$tail` after the table name. The text is
@@ -495,6 +505,23 @@ pub async fn request(
         .ok_or_else(|| broken("a bond vanished while it was being made"))
 }
 
+/// LND's words for an invoice it does not have. The second ones are those of a node that has not
+/// made any yet.
+const UNKNOWN_INVOICE: [&str; 2] = ["unable to locate invoice", "there are no existing invoices"];
+
+/// Where a bond's hold invoice stands on the node. LND can be set to delete cancelled invoices,
+/// so one the node does not know counts as cancelled: it can no longer be paid or settled, and
+/// waiting for it would never end. That this is simply another node is ruled out at start-up:
+/// `app::maintenance` refuses a switch while a bond is open, unless told the old node is gone.
+async fn hold_state(node: &dyn LightningBackend, bond: &Bond) -> Result<HoldState, BackendError> {
+    match node.hold_invoice_state(&bond.payment_hash).await {
+        Err(BackendError::Rejected(e)) if UNKNOWN_INVOICE.iter().any(|text| e.contains(text)) => {
+            Ok(HoldState::Canceled)
+        }
+        seen => seen,
+    }
+}
+
 /// Asks the node where the bonds of an order stand and returns them. A paid `requested` bond
 /// becomes `locked`. A bond whose invoice the node shows as cancelled (it expired unpaid, or the
 /// locked payment ran into its timeout) becomes `released`: the money is back with the payer.
@@ -508,11 +535,7 @@ pub async fn refresh(
         if bond.state != REQUESTED && bond.state != LOCKED {
             continue;
         }
-        let seen = node
-            .hold_invoice_state(&bond.payment_hash)
-            .await
-            .map_err(node_err)?;
-        match seen {
+        match hold_state(node, &bond).await.map_err(node_err)? {
             HoldState::Accepted if bond.state == REQUESTED => {
                 sqlx::query("UPDATE liquidity_bonds SET state = ? WHERE id = ? AND state = ?")
                     .bind(LOCKED)
@@ -626,10 +649,9 @@ async fn finish_release(
     let cancelled = match node.cancel_hold_invoice(&bond.payment_hash).await {
         Ok(()) => true,
         // Refused: fine if the invoice is already cancelled.
-        Err(BackendError::Rejected(_)) => matches!(
-            node.hold_invoice_state(&bond.payment_hash).await,
-            Ok(HoldState::Canceled)
-        ),
+        Err(BackendError::Rejected(_)) => {
+            matches!(hold_state(node, bond).await, Ok(HoldState::Canceled))
+        }
         Err(_) => false,
     };
     if !cancelled {
@@ -649,8 +671,10 @@ async fn finish_release(
 }
 
 /// Takes a locked bond and records who it is owed to: the row first, then the node settles the
-/// hold invoice. Returns false, and changes nothing, for a bond that is not `locked`. A node
-/// that cannot be reached leaves the settle to the housekeeping pass.
+/// hold invoice. Returns true only once the node has settled it. Returns false, and changes
+/// nothing, for a bond that is not `locked`. Also false if the payment had already gone back
+/// (the bond ends as `released`), and if the node has not confirmed the settle: the housekeeping
+/// pass repeats it, and the row then says how it ended.
 pub async fn slash(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -678,23 +702,23 @@ pub async fn slash(
     let bond = by_id(pool, id)
         .await?
         .ok_or_else(|| broken("a bond vanished while it was taken"))?;
-    finish_slash(pool, node, &bond).await?;
-    Ok(true)
+    finish_slash(pool, node, &bond).await
 }
 
 /// The node half of taking a bond: settle the hold invoice, then mark the row done. If the
 /// locked payment already ran into its timeout there is nothing to settle: the money is back
-/// with the payer, so the bond ends as `released` and nobody is owed anything.
+/// with the payer, so the bond ends as `released` and nobody is owed anything. Returns true when
+/// the node has settled it.
 async fn finish_slash(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
     bond: &Bond,
-) -> Result<(), MostroError> {
+) -> Result<bool, MostroError> {
     // bipnip: sealed at rest (src/sealed.rs).
     let preimage = crate::sealed::open(&format!("liquidity_bonds/{}", bond.id), &bond.preimage)?;
     let seen = match node.settle_hold_invoice(&preimage).await {
         Ok(()) => Some(HoldState::Settled),
-        Err(BackendError::Rejected(_)) => node.hold_invoice_state(&bond.payment_hash).await.ok(),
+        Err(BackendError::Rejected(_)) => hold_state(node, bond).await.ok(),
         Err(_) => None,
     };
     let (to, what) = match seen {
@@ -705,7 +729,7 @@ async fn finish_slash(
                 "liquidity bond {}: not settled on the node yet; housekeeping retries",
                 bond.id
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     tracing::info!("liquidity bond {}: {what}", bond.id);
@@ -719,7 +743,7 @@ async fn finish_slash(
     .execute(pool)
     .await
     .map_err(db_err)?;
-    Ok(())
+    Ok(to == SLASHED)
 }
 
 /// The member a bond is owed to sends its invoice. Checked: `claimant` is the recorded
@@ -874,9 +898,9 @@ async fn being_paid_out(pool: &SqlitePool) -> Result<Vec<Bond>, MostroError> {
     rows.iter().map(read).collect()
 }
 
-/// True when any bond still needs the node: one not yet ended, a node call still owed, or a
-/// payout under way. An instance without such bonds never connects for them.
-pub async fn any_open(pool: &SqlitePool) -> Result<bool, MostroError> {
+/// How many bonds still need the node: one not yet ended, a node call still owed, or a payout
+/// under way. A taken bond that waits for its recipient's invoice does not: any node can pay it.
+pub async fn open_count(pool: &SqlitePool) -> Result<u32, MostroError> {
     let row = sqlx::query(
         "SELECT COUNT(*) AS n FROM liquidity_bonds \
          WHERE state IN ('requested', 'locked', 'claimed') OR node_done = 0",
@@ -885,7 +909,13 @@ pub async fn any_open(pool: &SqlitePool) -> Result<bool, MostroError> {
     .await
     .map_err(db_err)?;
     let n: i64 = row.try_get("n").map_err(db_err)?;
-    Ok(n > 0)
+    Ok(n.max(0) as u32)
+}
+
+/// True when any bond still needs the node. An instance without such bonds never connects for
+/// them.
+pub async fn any_open(pool: &SqlitePool) -> Result<bool, MostroError> {
+    Ok(open_count(pool).await? > 0)
 }
 
 /// One housekeeping pass over all bonds at `now`:
@@ -1008,6 +1038,8 @@ pub(crate) mod testing {
     #[derive(Default)]
     struct Inner {
         holds: HashMap<String, HoldState>,
+        /// True once the node has made an invoice.
+        made: bool,
         payments: HashMap<String, PaymentState>,
         /// Every payment sent: (invoice, fee limit in msat).
         sent: Vec<(String, u64)>,
@@ -1017,6 +1049,8 @@ pub(crate) mod testing {
         down: bool,
         /// True when the node says it is not synced to chain and graph yet.
         unsynced: bool,
+        /// True when settles are not answered, while everything else is.
+        settle_unanswered: bool,
         pay_outcome: Option<PaymentState>,
     }
 
@@ -1064,6 +1098,11 @@ pub(crate) mod testing {
             inner.holds.insert(hash.to_string(), HoldState::Canceled);
         }
 
+        /// The node deletes a cancelled invoice, as LND can be set to.
+        pub(crate) fn forget(&self, hash: &str) {
+            self.inner.lock().expect("node").holds.remove(hash);
+        }
+
         pub(crate) fn hold(&self, hash: &str) -> Option<HoldState> {
             self.inner.lock().expect("node").holds.get(hash).copied()
         }
@@ -1084,6 +1123,11 @@ pub(crate) mod testing {
 
         pub(crate) fn set_down(&self, down: bool) {
             self.inner.lock().expect("node").down = down;
+        }
+
+        /// The node stops answering settles, or answers them again.
+        pub(crate) fn set_settle_unanswered(&self, unanswered: bool) {
+            self.inner.lock().expect("node").settle_unanswered = unanswered;
         }
 
         /// What the next payments end as; `None` means they succeed.
@@ -1146,6 +1190,7 @@ pub(crate) mod testing {
             inner
                 .holds
                 .insert(req.payment_hash.clone(), HoldState::Open);
+            inner.made = true;
             Ok(format!("lnbcrt1{}", req.payment_hash))
         }
 
@@ -1158,13 +1203,21 @@ pub(crate) mod testing {
                 .holds
                 .get(payment_hash)
                 .copied()
-                .ok_or(BackendError::Rejected("no such invoice".into()))
+                // LND's own words, which are others until it has made its first invoice.
+                .ok_or_else(|| {
+                    let text = if inner.made {
+                        "unable to locate invoice"
+                    } else {
+                        "there are no existing invoices"
+                    };
+                    BackendError::Rejected(text.into())
+                })
         }
 
         async fn settle_hold_invoice(&self, preimage: &str) -> Result<(), BackendError> {
             use bitcoin::hex::FromHex;
             let mut inner = self.inner.lock().expect("node");
-            if inner.down {
+            if inner.down || inner.settle_unanswered {
                 return Err(down());
             }
             let bytes = <[u8; 32]>::from_hex(preimage)
@@ -1606,7 +1659,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(taken);
+        assert!(!taken, "the node has not settled it yet");
         assert_eq!(case.state().await, (SLASHED.to_string(), false));
         // Not settled yet: a claim has to wait.
         let (claim_invoice, _) = invoice(owed_msat(), 3_600);
@@ -1647,6 +1700,61 @@ mod tests {
             CantDoReason::IsNotYourOrder
         );
         assert!(case.node.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bond_is_not_taken_when_its_payment_had_already_gone_back() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.time_out(&bond.payment_hash);
+        let taken = slash(&case.pool, &*case.node, bond.id, &key(), &key(), now())
+            .await
+            .unwrap();
+        assert!(!taken);
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn a_settle_is_not_repeated_for_an_invoice_the_node_has_deleted() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.set_down(true);
+        slash(&case.pool, &*case.node, bond.id, &key(), &key(), now())
+            .await
+            .unwrap();
+        // The payment went back meanwhile, and this node deletes cancelled invoices.
+        case.node.forget(&bond.payment_hash);
+        case.node.set_down(false);
+        case.pass(now()).await;
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn a_release_is_not_repeated_for_an_invoice_the_node_has_deleted() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.forget(&bond.payment_hash);
+        release(&case.pool, &*case.node, bond.id).await.unwrap();
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn an_unpaid_bond_is_over_once_the_node_has_deleted_its_invoice() {
+        let case = Case::new().await;
+        case.node.forget(&case.bond().await.payment_hash);
+        refresh(&case.pool, &*case.node, RING, case.order)
+            .await
+            .unwrap();
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn a_new_node_without_any_invoice_ends_the_bonds_of_the_old_one() {
+        let case = Case::new().await;
+        case.lock().await;
+        let new = MockNode::new();
+        refresh(&case.pool, &*new, RING, case.order).await.unwrap();
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
     }
 
     #[tokio::test]
