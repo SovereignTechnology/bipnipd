@@ -823,6 +823,42 @@ mod handler_tests {
         }
     }
 
+    /// The same rule as in `admin_cancel`: a bond preimage that does not open
+    /// stops the ruling while the escrow is still held.
+    #[tokio::test]
+    async fn a_bond_that_does_not_open_stops_the_ruling_before_the_settle() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
+            .bind(taker.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        let settled = std::cell::Cell::new(false);
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| {
+                settled.set(true);
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(!settled.get(), "the escrow must not move for this ruling");
+    }
+
     /// Closing the dispute waits for the relays, and a restart meanwhile would
     /// lose a ruling that is not written yet. Here the close only works once
     /// both slashes are.

@@ -1078,6 +1078,39 @@ mod tests {
         ));
     }
 
+    /// A solver's own cancel is answered by its handler, and it is no
+    /// cooperative cancel.
+    #[tokio::test]
+    async fn close_dispute_after_resolution_does_not_notify_the_solver_of_an_admin_cancel() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let solver = Keys::generate();
+
+        let mut order = create_order(Some(buyer), Some(seller), Status::Dispute);
+        order.seller_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+
+        let mut dispute = Dispute::new(order.id, Status::Active.to_string());
+        dispute.solver_pubkey = Some(solver.public_key().to_string());
+        dispute.create(&pool).await.unwrap();
+
+        close_dispute_after_resolution(
+            &ctx,
+            &order,
+            DisputeStatus::SellerRefunded,
+            &Keys::generate(),
+            "admin cancel",
+        )
+        .await;
+
+        let dispute = find_dispute_by_order_id(&pool, order.id).await.unwrap();
+        assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
+        let queue = MESSAGE_QUEUES.queue_order_msg.read().await;
+        assert!(queue.iter().all(|(_, dest)| *dest != solver.public_key()));
+    }
+
     #[tokio::test]
     async fn close_dispute_after_resolution_does_not_duplicate_admin_settle_notification() {
         let pool = create_test_pool().await;

@@ -487,6 +487,7 @@ mod tests {
     use super::*;
     use crate::app::bond::{Bond, BondRole, BondState};
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+    use crate::db::find_dispute_by_order_id;
     use crate::lightning::LndConnector;
     use sqlx::SqlitePool;
     use std::sync::Arc;
@@ -1069,6 +1070,11 @@ mod tests {
             let state = state_of(ctx.pool(), bond).await;
             assert_eq!(state, BondState::Locked.to_string());
         }
+        // A closed dispute can no longer be taken over by another solver.
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::InProgress.to_string());
 
         sqlx::query("DROP TRIGGER no_slice")
             .execute(ctx.pool())
@@ -1090,6 +1096,53 @@ mod tests {
         assert!(queued_actions_for(seller)
             .await
             .contains(&Action::BondSlashed));
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
+    }
+
+    /// A bond preimage that does not open can never be settled, so its slash can
+    /// never be recorded. The ruling is refused while the escrow is still held:
+    /// LND is not reachable here, so a refund would be the error that comes back.
+    #[tokio::test]
+    async fn a_bond_that_does_not_open_stops_the_ruling_before_the_refund() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query("UPDATE orders SET hash = ? WHERE id = ?")
+            .bind("11".repeat(32))
+            .bind(order.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
+            .bind(taker.id)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+
+        let result = admin_cancel_action(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+        )
+        .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(MostroInternalErr(ServiceError::UnexpectedError(_)))
+            ),
+            "expected the bond to stop the ruling before the LND cancel, got {result:?}"
+        );
     }
 
     // ── Operator cancel of a still-Pending order ─────────────────────────

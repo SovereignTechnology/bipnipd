@@ -3586,8 +3586,8 @@ mod tests {
         assert_eq!(total, 1000, "cumulative slash clamped to the bond amount");
     }
 
-    /// Two slices can be in dispute at once, so the caller's copy of the maker
-    /// bond may be older than the other slice's slash.
+    /// The clamp must not depend on the caller's copy of the maker bond, which
+    /// may be older than another slice's slash.
     #[tokio::test]
     async fn record_maker_slice_slash_counts_a_slash_newer_than_the_callers_bond() {
         let pool = setup_pool().await;
@@ -5325,10 +5325,13 @@ mod tests {
         let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
         insert_range_order_row(&pool, &root).await;
         let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
-        sqlx::query("DROP TABLE bonds")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_slice BEFORE INSERT ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slice failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let err = record_maker_slice_slash(
             &pool,
@@ -5340,7 +5343,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.to_string().is_empty());
+        assert!(err.to_string().contains("injected slice failure"), "{err}");
     }
 
     // ── Coverage: `resolve_range_maker_bond_at_close` edge branches ─────────
