@@ -366,7 +366,7 @@ The daemon ships a **maintenance (drain) mode** for this. Full design in
 | `escrowed_orders` | orders with a hold invoice in a non-terminal status, minus settled ones whose payout durably failed (waiting for the buyer's new invoice, payable from any node) |
 | `inflight_payouts` | buyer payouts in flight (`settled-hold-invoice` with a payout hash) |
 | `inflight_dev_fees` | dev-fee payouts claimed or in flight; a merely unpaid dev fee is paid by whichever node is connected and does not count |
-| `open_bonds` | bond hold invoices still open (`requested` / `locked`) |
+| `open_bonds` | bond hold invoices still open (`requested` / `locked`), and bonds on liquidity orders that still need the node: the lease or ring is not over, or a cancel, settle or payout is still to be made |
 | `pending_bond_payouts` | slashed-bond payouts already dispatched and being tracked on the node; one still waiting for the winner's invoice does not count |
 | `pending_orders` | informational only: no escrow, does not block the switch |
 
@@ -461,6 +461,9 @@ not by the call. With the daemon stopped:
    the change without the override; set `allow_node_change = true` only if a
    row could not be closed and you knowingly leave it unresolved. Turn it
    back off afterwards.
+
+Bonds on liquidity orders (table `liquidity_bonds`) are not closed by hand:
+see `docs/MAINTENANCE_MODE_LN_MIGRATION.md` §5.1.
 
 ### Reading what happened in the logs
 

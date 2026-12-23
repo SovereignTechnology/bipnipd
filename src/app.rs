@@ -161,6 +161,19 @@ async fn check_trade_index(
     // If user is present, we check the trade index and signature
     match is_user_present(pool, event.identity.to_string()).await {
         Ok(user) => {
+            // Trade keys count from 1. A lower index would let a used trade key back in.
+            // Drop-when: 2027-03-01 (review: does upstream still accept it from a known user?)
+            if event.identity != event.sender && matches!(message_kind.trade_index, Some(..=0)) {
+                tracing::info!("Invalid trade index");
+                manage_errors(
+                    MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex),
+                    msg.clone(),
+                    event.clone(),
+                    &message_kind.action,
+                )
+                .await;
+                return Err(MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex));
+            }
             if let index @ 1.. = message_kind.trade_index() {
                 // Inner-tuple signature is already decoded by unwrap_message.
                 let sig = event.signature.ok_or_else(|| {

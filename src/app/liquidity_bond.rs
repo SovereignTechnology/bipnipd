@@ -505,6 +505,19 @@ pub async fn request(
         .ok_or_else(|| broken("a bond vanished while it was being made"))
 }
 
+/// Where a bond's hold invoice stands on the node. LND can be set to delete cancelled invoices,
+/// so one the node does not know counts as cancelled: it can no longer be paid or settled, and
+/// waiting for it would never end. That this is simply another node is ruled out at start-up:
+/// `app::maintenance` refuses a switch while a bond is open, unless told the old node is gone.
+async fn hold_state(node: &dyn LightningBackend, bond: &Bond) -> Result<HoldState, BackendError> {
+    match node.hold_invoice_state(&bond.payment_hash).await {
+        Err(BackendError::Rejected(e)) if e.contains("unable to locate invoice") => {
+            Ok(HoldState::Canceled)
+        }
+        seen => seen,
+    }
+}
+
 /// Asks the node where the bonds of an order stand and returns them. A paid `requested` bond
 /// becomes `locked`. A bond whose invoice the node shows as cancelled (it expired unpaid, or the
 /// locked payment ran into its timeout) becomes `released`: the money is back with the payer.
@@ -518,11 +531,7 @@ pub async fn refresh(
         if bond.state != REQUESTED && bond.state != LOCKED {
             continue;
         }
-        let seen = node
-            .hold_invoice_state(&bond.payment_hash)
-            .await
-            .map_err(node_err)?;
-        match seen {
+        match hold_state(node, &bond).await.map_err(node_err)? {
             HoldState::Accepted if bond.state == REQUESTED => {
                 sqlx::query("UPDATE liquidity_bonds SET state = ? WHERE id = ? AND state = ?")
                     .bind(LOCKED)
@@ -636,10 +645,9 @@ async fn finish_release(
     let cancelled = match node.cancel_hold_invoice(&bond.payment_hash).await {
         Ok(()) => true,
         // Refused: fine if the invoice is already cancelled.
-        Err(BackendError::Rejected(_)) => matches!(
-            node.hold_invoice_state(&bond.payment_hash).await,
-            Ok(HoldState::Canceled)
-        ),
+        Err(BackendError::Rejected(_)) => {
+            matches!(hold_state(node, bond).await, Ok(HoldState::Canceled))
+        }
         Err(_) => false,
     };
     if !cancelled {
@@ -706,14 +714,7 @@ async fn finish_slash(
     let preimage = crate::sealed::open(&format!("liquidity_bonds/{}", bond.id), &bond.preimage)?;
     let seen = match node.settle_hold_invoice(&preimage).await {
         Ok(()) => Some(HoldState::Settled),
-        Err(BackendError::Rejected(_)) => match node.hold_invoice_state(&bond.payment_hash).await {
-            // LND can be set to delete cancelled invoices. One it no longer knows can never be
-            // settled, and waiting for it would never end.
-            Err(BackendError::Rejected(e)) if e.contains("unable to locate invoice") => {
-                Some(HoldState::Canceled)
-            }
-            seen => seen.ok(),
-        },
+        Err(BackendError::Rejected(_)) => hold_state(node, bond).await.ok(),
         Err(_) => None,
     };
     let (to, what) = match seen {
@@ -893,9 +894,9 @@ async fn being_paid_out(pool: &SqlitePool) -> Result<Vec<Bond>, MostroError> {
     rows.iter().map(read).collect()
 }
 
-/// True when any bond still needs the node: one not yet ended, a node call still owed, or a
-/// payout under way. An instance without such bonds never connects for them.
-pub async fn any_open(pool: &SqlitePool) -> Result<bool, MostroError> {
+/// How many bonds still need the node: one not yet ended, a node call still owed, or a payout
+/// under way. A taken bond that waits for its recipient's invoice does not: any node can pay it.
+pub async fn open_count(pool: &SqlitePool) -> Result<u32, MostroError> {
     let row = sqlx::query(
         "SELECT COUNT(*) AS n FROM liquidity_bonds \
          WHERE state IN ('requested', 'locked', 'claimed') OR node_done = 0",
@@ -904,7 +905,13 @@ pub async fn any_open(pool: &SqlitePool) -> Result<bool, MostroError> {
     .await
     .map_err(db_err)?;
     let n: i64 = row.try_get("n").map_err(db_err)?;
-    Ok(n > 0)
+    Ok(n.max(0) as u32)
+}
+
+/// True when any bond still needs the node. An instance without such bonds never connects for
+/// them.
+pub async fn any_open(pool: &SqlitePool) -> Result<bool, MostroError> {
+    Ok(open_count(pool).await? > 0)
 }
 
 /// One housekeeping pass over all bonds at `now`:

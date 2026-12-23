@@ -9,6 +9,7 @@
 
 use crate::app::bond::types::BondState;
 use crate::app::daemon_state;
+use crate::app::liquidity_bond;
 use mostro_core::error::MostroError::{self, MostroInternalErr};
 use mostro_core::error::ServiceError;
 use mostro_core::prelude::{Action, Status};
@@ -250,6 +251,7 @@ pub struct DrainCounters {
     /// payment to a Lightning address the new node can make just as well.
     pub inflight_dev_fees: u32,
     /// D — bond hold invoices still open (`requested` / `locked`).
+    /// bipnip: and the bonds on liquidity orders that still need the node.
     pub open_bonds: u32,
     /// E — slashed-bond payouts in flight (`pending-payout` with a
     /// `payout_payment_hash`): `run_bond_payout_cycle` reconciles that hash
@@ -417,6 +419,7 @@ pub async fn drain_counters(pool: &SqlitePool) -> Result<DrainCounters, MostroEr
         )
         .await?,
         // D is exactly `BondState::holds_htlc()`; keep the two in sync.
+        // bipnip: and the bonds on liquidity orders, which are hold invoices on this node too.
         open_bonds: count(
             pool,
             "SELECT COUNT(*) FROM bonds WHERE hash IS NOT NULL AND state IN (?1, ?2, ?3)",
@@ -426,7 +429,8 @@ pub async fn drain_counters(pool: &SqlitePool) -> Result<DrainCounters, MostroEr
                 BondState::PendingSettle.to_string(),
             ],
         )
-        .await?,
+        .await?
+            + liquidity_bond::open_count(pool).await?,
         // E is the bond twin of B: only a payout already dispatched is
         // tracked on the old node.
         pending_bond_payouts: count(

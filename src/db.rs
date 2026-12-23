@@ -2108,8 +2108,9 @@ pub async fn update_user_trade_index(
     }
 
     // Never lowered: a message without an index counts as 0, and a lower number would let used
-    // trade keys back in. A second order under the same index does not get this far:
-    // `check_trade_index` refuses it, and messages are handled one at a time.
+    // trade keys back in. A second order under an index counted here does not get this far:
+    // `check_trade_index` refuses it, and messages are handled one at a time. The next trade key
+    // of a range order (`app::release`) is not counted, so its index is accepted once more.
     // Drop-when: 2027-03-01 (review: does upstream still let this go down?)
     let result = sqlx::query(
         r#"
