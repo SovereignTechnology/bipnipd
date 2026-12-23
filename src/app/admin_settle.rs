@@ -867,10 +867,64 @@ mod handler_tests {
         assert_eq!(state, BondState::Locked.to_string());
     }
 
-    /// The seller's release out of this dispute hung, and the scheduler handed
-    /// it back. It takes such a release forward once LND shows the escrow
-    /// settled, but not when a solver settled it and still has to repeat the
-    /// ruling.
+    /// Whether the scheduler takes a release of this order forward once its grace
+    /// time is over and LND shows the escrow settled.
+    async fn is_left_to_the_scheduler(pool: &SqlitePool, order_id: uuid::Uuid) -> bool {
+        let found = crate::db::find_unmarked_release_claims(pool, -1)
+            .await
+            .unwrap();
+        found.iter().any(|order| order.id == order_id)
+    }
+
+    /// The seller's release out of this dispute hung, and the scheduler handed it
+    /// back. Then the solver's settle gets no answer. It may have landed, or that
+    /// of the release, so the buyer's payout must still have somebody to see to it.
+    #[tokio::test]
+    async fn a_settle_that_fails_leaves_an_earlier_release_to_the_scheduler() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, _) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let event = admin_event(admin.public_key());
+        for released in [true, false] {
+            sqlx::query(
+                "UPDATE orders SET release_claimed_at = ?, release_prior_status = 'dispute'",
+            )
+            .bind(released.then_some(1))
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+
+            let failed = admin_settle_action_with_settle(
+                &ctx,
+                ruling(order.id, false, true),
+                &event,
+                &admin,
+                &mut ln,
+                async |_, _, _| Err(MostroInternalErr(ServiceError::LnNodeError("lost".into()))),
+            )
+            .await;
+
+            assert!(failed.is_err());
+            let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, Status::Dispute.to_string());
+            // The solver comes first for the grace time, then the release.
+            let soon = crate::db::find_unmarked_release_claims(ctx.pool(), 600).await;
+            assert!(soon.unwrap().is_empty());
+            let left = is_left_to_the_scheduler(ctx.pool(), order.id).await;
+            assert_eq!(
+                left, released,
+                "an order nobody released stays with the solver"
+            );
+        }
+    }
+
+    /// Once the escrow is settled, the order must not be closed by such a release
+    /// while the ruling still has to be repeated.
     #[tokio::test]
     async fn a_release_handed_back_before_does_not_overtake_the_ruling() {
         let pool = setup_pool().await;
@@ -901,15 +955,8 @@ mod handler_tests {
         )
         .await;
         assert!(failed.is_err());
-        // The scheduler, with LND showing the escrow settled.
-        let releases = crate::db::find_unmarked_release_claims(ctx.pool(), 600)
-            .await
-            .unwrap();
-        for release in releases {
-            crate::db::mark_release_settled(ctx.pool(), release.id)
-                .await
-                .unwrap();
-        }
+        // However long the solver takes to repeat it.
+        assert!(!is_left_to_the_scheduler(ctx.pool(), order.id).await);
         sqlx::query("DROP TRIGGER no_slash")
             .execute(ctx.pool())
             .await
