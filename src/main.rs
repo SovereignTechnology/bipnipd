@@ -377,9 +377,10 @@ async fn main() -> Result<()> {
                 "Lightning node changed from {previous} to {node_pubkey} with open escrow \
                  ({counters:?}) — [lightning].allow_node_change = true, continuing. Disputed \
                  escrow can still be closed with AdminCancel (the old-node HTLC refunds the \
-                 seller at CLTV expiry) and its bonds released; settled escrow, bond slashes \
-                 and range maker bond closes bound to the old node CANNOT be executed by the \
-                 daemon and stay Locked, see docs/MAINTENANCE_MODE_LN_MIGRATION.md §5.1"
+                 seller at CLTV expiry) and its bonds released; settling escrow bound to the \
+                 old node CANNOT be executed by the daemon, and a bond slash not yet settled \
+                 there is LOST: its bond ends as released and pays no share, see \
+                 docs/MAINTENANCE_MODE_LN_MIGRATION.md §5.1"
             );
         }
         NodeIdentityDecision::ChangedWithOpenEscrow { previous, counters } => {
