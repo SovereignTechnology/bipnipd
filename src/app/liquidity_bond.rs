@@ -1034,6 +1034,8 @@ pub(crate) mod testing {
     #[derive(Default)]
     struct Inner {
         holds: HashMap<String, HoldState>,
+        /// True once the node has made an invoice.
+        made: bool,
         payments: HashMap<String, PaymentState>,
         /// Every payment sent: (invoice, fee limit in msat).
         sent: Vec<(String, u64)>,
@@ -1184,6 +1186,7 @@ pub(crate) mod testing {
             inner
                 .holds
                 .insert(req.payment_hash.clone(), HoldState::Open);
+            inner.made = true;
             Ok(format!("lnbcrt1{}", req.payment_hash))
         }
 
@@ -1196,8 +1199,15 @@ pub(crate) mod testing {
                 .holds
                 .get(payment_hash)
                 .copied()
-                // LND's own words.
-                .ok_or(BackendError::Rejected("unable to locate invoice".into()))
+                // LND's own words, which are others until it has made its first invoice.
+                .ok_or_else(|| {
+                    let text = if inner.made {
+                        "unable to locate invoice"
+                    } else {
+                        "there are no existing invoices"
+                    };
+                    BackendError::Rejected(text.into())
+                })
         }
 
         async fn settle_hold_invoice(&self, preimage: &str) -> Result<(), BackendError> {
@@ -1731,6 +1741,15 @@ mod tests {
         refresh(&case.pool, &*case.node, RING, case.order)
             .await
             .unwrap();
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn a_new_node_without_any_invoice_ends_the_bonds_of_the_old_one() {
+        let case = Case::new().await;
+        case.lock().await;
+        let new = MockNode::new();
+        refresh(&case.pool, &*new, RING, case.order).await.unwrap();
         assert_eq!(case.state().await, (RELEASED.to_string(), true));
     }
 
