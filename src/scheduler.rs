@@ -1966,9 +1966,8 @@ async fn job_reconcile_stranded_maker_bonds(ctx: AppContext) {
 
     tokio::spawn(async move {
         let pool = ctx.pool();
-        let mut seen = HashSet::new();
         loop {
-            bond::reconcile_stranded_range_maker_bonds(pool, &mut seen).await;
+            bond::reconcile_stranded_range_maker_bonds(pool).await;
             tokio::time::sleep(tokio::time::Duration::from_secs(interval)).await;
         }
     });
