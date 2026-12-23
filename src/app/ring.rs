@@ -33,7 +33,8 @@
 //! reported one, and not one another member reported). Otherwise the bond is taken and owed to
 //! the member it should have opened to, who claims it with an invoice. So a member's word alone
 //! never takes another member's bond, and a member that opened is safe from a neighbour that
-//! denies it. While the node cannot be asked, nothing is decided.
+//! denies it. While the node cannot be asked, nothing is decided, and the ring closes only once
+//! the node has settled every bond that is taken.
 //!
 //! What the instance vouches for is small on purpose. Members check the roster, every binding in
 //! it and every commit themselves, and a channel counts only when the member it was opened to
@@ -1023,11 +1024,20 @@ async fn judge(
         if kept {
             liquidity_bond::release(pool, node, bond.id).await?;
         } else {
+            // Whether it was taken is read from the row (`bonds_decided`, `close`): the node may
+            // settle it only later.
             liquidity_bond::slash(pool, node, bond.id, &next.identity, &next.trade_pubkey, now)
                 .await?;
         }
     }
     Ok(())
+}
+
+/// True once it is certain how every bond of a ring ended (a ring may have none). Members are
+/// told whose bond was taken only then, and only once.
+async fn bonds_decided(pool: &SqlitePool, id: Uuid) -> Result<bool, MostroError> {
+    let bonds = liquidity_bond::of_order(pool, RING, id).await?;
+    Ok(bonds.iter().all(|bond| bond.is_decided()))
 }
 
 /// Lets go every bond of a ring that is still held, now. Best effort: a bond the node could not
@@ -1239,7 +1249,8 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str) -> Result<bool, MostroErro
         .collect();
     let ring = row.ring()?;
     // This instance's account of each edge, for announced rings: opened when the receiver
-    // confirmed it or the bond came back, missing otherwise.
+    // confirmed it or the bond was given back, missing otherwise. A bond with a recipient was
+    // to be taken: the channel was missing, even if the payment had gone back by then.
     if ring.terms.announce {
         let now = now();
         for (place, member) in members.iter().enumerate() {
@@ -1247,7 +1258,8 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str) -> Result<bool, MostroErro
             let bond = bonds
                 .iter()
                 .find(|bond| bond.payer_identity == member.identity);
-            let opened = member.edge_verified || bond.is_some_and(|bond| !bond.was_taken());
+            let opened =
+                member.edge_verified || bond.is_some_and(|bond| bond.recipient_identity.is_none());
             let decided = liquidity_outcome::Decided {
                 deal: Deal::Ring,
                 subject: ring.id(),
@@ -1498,8 +1510,8 @@ async fn ids(
 /// 1. rings whose slots did not fill before their expiry become `expired`, and the members that
 ///    had joined are told;
 /// 2. rings whose window has ended are closed as `partial`, and every member is told which
-///    channels were confirmed (the channels that were opened stand); a ring with bonds is left
-///    to [`bond_pass`], which decides its bonds first;
+///    channels were confirmed (the channels that were opened stand); a ring with bonds only once
+///    [`bond_pass`] has decided them and the node has settled those that are taken;
 /// 3. order events that are behind are brought up to date, stopping at the first failure.
 async fn housekeeping_pass_with<F, Fut>(
     pool: &SqlitePool,
@@ -1534,7 +1546,7 @@ where
     )
     .await?;
     for id in overdue {
-        if liquidity_bond::of_order(pool, RING, id).await?.is_empty() {
+        if bonds_decided(pool, id).await? {
             close(pool, id, PARTIAL).await?;
         }
     }
@@ -1565,7 +1577,8 @@ where
 ///
 /// 1. rings collecting bonds are brought forward ([`bonding_step`]);
 /// 2. rings with bonds whose window has ended have each bond decided ([`judge`]) and are then
-///    closed; if the node cannot be asked, the ring stays open until it can;
+///    closed; if the node cannot be asked, or does not confirm a settle, the ring stays open
+///    until it does;
 /// 3. a bond still held on a ring that is over is let go (a safety net: it errs towards the
 ///    member that paid);
 /// 4. node calls still owed and payouts are moved on (`liquidity_bond::housekeeping`).
@@ -1617,7 +1630,9 @@ async fn bond_pass(
             }
         }
         judge(pool, node, id, now).await?;
-        close(pool, id, PARTIAL).await?;
+        if bonds_decided(pool, id).await? {
+            close(pool, id, PARTIAL).await?;
+        }
     }
 
     let rows = sqlx::query(

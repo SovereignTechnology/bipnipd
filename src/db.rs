@@ -2107,9 +2107,13 @@ pub async fn update_user_trade_index(
         return Err(MostroCantDo(CantDoReason::InvalidTradeIndex));
     }
 
+    // Never lowered: a message without an index counts as 0, and a lower number would let used
+    // trade keys back in. A second order under the same index does not get this far:
+    // `check_trade_index` refuses it, and messages are handled one at a time.
+    // Drop-when: 2027-03-01 (review: does upstream still let this go down?)
     let result = sqlx::query(
         r#"
-            UPDATE users SET last_trade_index = ?1 WHERE pubkey = ?2
+            UPDATE users SET last_trade_index = MAX(last_trade_index, ?1) WHERE pubkey = ?2
         "#,
     )
     .bind(trade_index)

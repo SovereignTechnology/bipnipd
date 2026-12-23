@@ -319,6 +319,16 @@ impl Bond {
     pub fn was_taken(&self) -> bool {
         matches!(self.state.as_str(), SLASHED | CLAIMED | PAID | FORFEITED)
     }
+
+    /// True once it is certain how the bond ended: given back, or settled by the node. While the
+    /// node still has to settle it, its payment may turn out to have gone back.
+    pub fn is_decided(&self) -> bool {
+        match self.state.as_str() {
+            REQUESTED | LOCKED => false,
+            SLASHED => self.node_done,
+            _ => true,
+        }
+    }
 }
 
 /// A `SELECT` of every column [`read`] wants, with `$tail` after the table name. The text is
@@ -649,8 +659,10 @@ async fn finish_release(
 }
 
 /// Takes a locked bond and records who it is owed to: the row first, then the node settles the
-/// hold invoice. Returns false, and changes nothing, for a bond that is not `locked`. A node
-/// that cannot be reached leaves the settle to the housekeeping pass.
+/// hold invoice. Returns true only once the node has settled it. Returns false, and changes
+/// nothing, for a bond that is not `locked`. Also false if the payment had already gone back
+/// (the bond ends as `released`), and if the node has not confirmed the settle: the housekeeping
+/// pass repeats it, and the row then says how it ended.
 pub async fn slash(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -678,23 +690,30 @@ pub async fn slash(
     let bond = by_id(pool, id)
         .await?
         .ok_or_else(|| broken("a bond vanished while it was taken"))?;
-    finish_slash(pool, node, &bond).await?;
-    Ok(true)
+    finish_slash(pool, node, &bond).await
 }
 
 /// The node half of taking a bond: settle the hold invoice, then mark the row done. If the
 /// locked payment already ran into its timeout there is nothing to settle: the money is back
-/// with the payer, so the bond ends as `released` and nobody is owed anything.
+/// with the payer, so the bond ends as `released` and nobody is owed anything. Returns true when
+/// the node has settled it.
 async fn finish_slash(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
     bond: &Bond,
-) -> Result<(), MostroError> {
+) -> Result<bool, MostroError> {
     // bipnip: sealed at rest (src/sealed.rs).
     let preimage = crate::sealed::open(&format!("liquidity_bonds/{}", bond.id), &bond.preimage)?;
     let seen = match node.settle_hold_invoice(&preimage).await {
         Ok(()) => Some(HoldState::Settled),
-        Err(BackendError::Rejected(_)) => node.hold_invoice_state(&bond.payment_hash).await.ok(),
+        Err(BackendError::Rejected(_)) => match node.hold_invoice_state(&bond.payment_hash).await {
+            // LND can be set to delete cancelled invoices. One it no longer knows can never be
+            // settled, and waiting for it would never end.
+            Err(BackendError::Rejected(e)) if e.contains("unable to locate invoice") => {
+                Some(HoldState::Canceled)
+            }
+            seen => seen.ok(),
+        },
         Err(_) => None,
     };
     let (to, what) = match seen {
@@ -705,7 +724,7 @@ async fn finish_slash(
                 "liquidity bond {}: not settled on the node yet; housekeeping retries",
                 bond.id
             );
-            return Ok(());
+            return Ok(false);
         }
     };
     tracing::info!("liquidity bond {}: {what}", bond.id);
@@ -719,7 +738,7 @@ async fn finish_slash(
     .execute(pool)
     .await
     .map_err(db_err)?;
-    Ok(())
+    Ok(to == SLASHED)
 }
 
 /// The member a bond is owed to sends its invoice. Checked: `claimant` is the recorded

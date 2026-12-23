@@ -735,6 +735,46 @@ async fn release_bond_now(pool: &SqlitePool, id: Uuid) {
     }
 }
 
+/// Tells the seller of every lease whose bond the node has settled that it is owed, once, and
+/// keeps this instance's account of it, which marks the seller as told. Goes by the rows: the
+/// node may confirm a settle on a later pass, or after a restart.
+async fn tell_taken(pool: &SqlitePool, now: u64) -> Result<(), MostroError> {
+    let rows = sqlx::query(
+        "SELECT b.order_id AS id FROM liquidity_bonds b JOIN leases l ON l.offer_id = b.order_id \
+         WHERE b.kind = 'lease' AND b.state = 'slashed' AND b.node_done = 1 \
+         AND NOT EXISTS (SELECT 1 FROM liquidity_outcomes o WHERE o.subject = l.lease_id)",
+    )
+    .fetch_all(pool)
+    .await
+    .map_err(db_err)?;
+    for row in rows {
+        let id: String = row.try_get("id").map_err(db_err)?;
+        let Ok(id) = Uuid::parse_str(&id) else {
+            continue;
+        };
+        let (Some(row), Some(lease)) = (
+            offer_by_id(pool, id).await?,
+            lease_by_offer(pool, id).await?,
+        ) else {
+            continue;
+        };
+        // This instance's account: the buyer's bond was taken.
+        let decided = liquidity_outcome::Decided {
+            deal: Deal::Lease,
+            subject: lease.lease_id,
+            network: row.offer.network,
+            nodes: [row.offer.seller_node, lease.buyer_node],
+            result: OutcomeResult::Slashed,
+            outpoint: None,
+        };
+        liquidity_outcome::queue(pool, &decided, now).await?;
+        // Tell the seller it is owed; it answers with an invoice.
+        let seller = stored_key(&row.seller_trade_pubkey)?;
+        enqueue_order_msg(None, Some(id), Action::LeaseBondClaim, None, seller, None).await;
+    }
+    Ok(())
+}
+
 /// Decides one lease bond that is still held, at `now`. See the module documentation for the
 /// rule; in short: back to the buyer unless the bond window has ended, the lease never became
 /// active, and this instance's node sees the channel the seller reported.
@@ -809,22 +849,10 @@ async fn decide_bond(
                 now,
             )
             .await?;
+            // If not, the payment had gone back and nothing is owed, or the node has not settled
+            // it yet and the housekeeping pass tells the seller later.
             if taken {
-                // This instance's account: the buyer's bond was taken.
-                let decided = liquidity_outcome::Decided {
-                    deal: Deal::Lease,
-                    subject: lease.lease_id.clone(),
-                    network: row.offer.network,
-                    nodes: [row.offer.seller_node.clone(), lease.buyer_node.clone()],
-                    result: OutcomeResult::Slashed,
-                    outpoint: None,
-                };
-                if let Err(e) = liquidity_outcome::queue(pool, &decided, now).await {
-                    tracing::warn!("lease {id}: outcome not kept: {e}");
-                }
-                // Tell the seller it is owed; it answers with an invoice.
-                let seller = stored_key(&row.seller_trade_pubkey)?;
-                enqueue_order_msg(None, Some(id), Action::LeaseBondClaim, None, seller, None).await;
+                tell_taken(pool, now).await?;
             }
             Ok(())
         }
@@ -1255,7 +1283,8 @@ async fn sync_order_event(ctx: &AppContext, id: Uuid) {
 ///    told. By then the hold invoice has timed out and the buyer has its money back, so this is
 ///    bookkeeping; a lease whose seller settled but never reported it active also lands here, and
 ///    is no less live between the two nodes for it;
-/// 3. order events that are behind are brought up to date, stopping at the first failure so dead
+/// 3. sellers owed a bond that the node settled only after the verdict are told ([`tell_taken`]);
+/// 4. order events that are behind are brought up to date, stopping at the first failure so dead
 ///    relays are not hammered.
 async fn housekeeping_pass_with<F, Fut>(
     pool: &SqlitePool,
@@ -1317,6 +1346,8 @@ where
             }
         }
     }
+
+    tell_taken(pool, now).await?;
 
     let rows = sqlx::query(
         "SELECT id FROM lease_offers WHERE synced_status IS NULL OR synced_status != status \
