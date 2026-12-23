@@ -10,9 +10,17 @@ use crate::util::{enqueue_order_msg, get_order, settle_seller_hold_invoice, upda
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use std::str::FromStr;
+use std::time::Duration;
 use tracing::error;
 
 use super::release::do_payment;
+
+/// How long the solver's settle waits for LND. The scheduler may take an earlier
+/// release forward [`crate::scheduler::UNMARKED_CLAIM_GRACE_SECS`] after the ruling
+/// came in. A settle that is still waiting then would find the order closed
+/// without the ruling, so it gives up long before that.
+// Drop-when: 2027-03-01 (review: does upstream limit its settle calls by then?)
+const SETTLE_ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn admin_settle_action(
     ctx: &AppContext,
@@ -154,9 +162,11 @@ async fn admin_settle_action_with_settle(
     // guarantee: an RPC timeout on a settle LND did apply returns `Err` with the
     // escrow already gone. The retry goes on then, because
     // `settle_seller_hold_invoice` accepts an escrow that is already settled.
-    settle(event, ln_client, &order)
+    tokio::time::timeout(SETTLE_ANSWER_TIMEOUT, settle(event, ln_client, &order))
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
+        .map_err(|_| "LND did not answer the settle in time".to_string())
+        .and_then(|settled| settled.map_err(|e| e.to_string()))
+        .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e)))?;
 
     // ---- Past this point the escrow has moved. ----
     //
@@ -212,15 +222,14 @@ async fn admin_settle_action_with_settle(
     .await;
     let ruling = match written {
         Ok(Some(ruling)) => ruling,
-        // A miss means another path owns the transition and completes the payout —
-        // but not the solver's `BondResolution`: `release_action` releases the taker
-        // bonds rather than applying the ruling. Pre-existing, out of scope here.
+        // Another path closed the order meanwhile, and sees to its payout. Nothing of
+        // this ruling is written, and it cannot be sent again.
         Ok(None) => {
-            tracing::warn!(
-                "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
-                order_updated.id
+            error!(
+                order_id = %order_updated.id,
+                "admin_settle: the order left the dispute before the solver's ruling could be recorded; an operator has to look at its bonds"
             );
-            return Ok(());
+            return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
         }
         Err(e) => {
             // The escrow is settled, so an earlier release would now go forward.
