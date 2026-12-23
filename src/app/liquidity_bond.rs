@@ -679,7 +679,16 @@ pub async fn slash(
         .await?
         .ok_or_else(|| broken("a bond vanished while it was taken"))?;
     finish_slash(pool, node, &bond).await?;
-    Ok(true)
+    // finish_slash can flip SLASHED -> RELEASED when the hold invoice already
+    // timed out on the node (money returned to the payer). Report whether the
+    // bond really ended SLASHED so lease/ring do not record a signed Slashed
+    // outcome and send a claim for a bond that is owed to nobody. A node that
+    // could not be reached leaves the row SLASHED (node_done = 0, retried by
+    // housekeeping), which still counts as taken.
+    let ended = by_id(pool, id)
+        .await?
+        .ok_or_else(|| broken("a bond vanished while it was slashed"))?;
+    Ok(ended.state == SLASHED)
 }
 
 /// The node half of taking a bond: settle the hold invoice, then mark the row done. If the
@@ -1619,6 +1628,29 @@ mod tests {
         assert_eq!(case.state().await, (SLASHED.to_string(), true));
         assert_eq!(case.node.hold(&bond.payment_hash), Some(HoldState::Settled));
         case.claim(&case.recipient, &claim_invoice).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_bond_slash_returns_false() {
+        // The hold invoice already timed out on the node: finish_slash flips
+        // the row to RELEASED, and slash() must report false so the lease/ring
+        // does not record a Slashed outcome or ask for a claim.
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.time_out(&bond.payment_hash);
+        let taken = slash(
+            &case.pool,
+            &*case.node,
+            bond.id,
+            &case.recipient,
+            &key(),
+            now(),
+        )
+        .await
+        .unwrap();
+        assert!(!taken);
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+        assert!(case.node.sent().is_empty());
     }
 
     #[tokio::test]

@@ -1096,17 +1096,53 @@ async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning
             }
         }
 
-        let (maker_action, new_status, edited_order) = match (order_status, order_kind) {
+        let target_status = match (order_status, order_kind) {
             (Status::WaitingBuyerInvoice, Kind::Sell) | (Status::WaitingPayment, Kind::Buy) => {
-                // Update order status
-                let _ = update_order_to_initial_state(
-                    pool,
+                Status::Pending
+            }
+            (Status::WaitingBuyerInvoice, Kind::Buy) | (Status::WaitingPayment, Kind::Sell) => {
+                Status::Canceled
+            }
+            _ => {
+                tracing::info!("Order Id {} not available for cancel", &order.id);
+                return;
+            }
+        };
+        let target_status_str = target_status.to_string();
+        // CAS the reset against the exact row we timed out (status +
+        // taken_at + escrow hash): a take/add_invoice that committed while
+        // the escrow/bond work ran makes this miss and we leave the trade
+        // alone for the next tick.
+        match cas_reset_order_to_initial_state(
+            pool,
+            &order,
+            order.amount,
+            order.fee,
+            order.dev_fee,
+            &target_status_str,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(
+                    "scheduler_timeout: order {} moved before timeout reset; leaving it alone",
+                    order.id
+                );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "scheduler_timeout: reset failed for order {} ({}); will retry next tick",
                     order.id,
-                    order.amount,
-                    order.fee,
-                    order.dev_fee,
-                )
-                .await;
+                    e
+                );
+                return;
+            }
+        }
+
+        let (maker_action, new_status) = match (order_status, order_kind) {
+            (Status::WaitingBuyerInvoice, Kind::Sell) | (Status::WaitingPayment, Kind::Buy) => {
                 info!(
                     "Republishing order Id {}, {}",
                     order.id,
@@ -1116,14 +1152,9 @@ async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning
                         "taker (buyer) did not send their invoice in time"
                     }
                 );
-                (
-                    Some(Action::NewOrder),
-                    Status::Pending,
-                    edit_pubkeys_order(pool, &order).await,
-                )
+                (Some(Action::NewOrder), Status::Pending)
             }
             (Status::WaitingBuyerInvoice, Kind::Buy) | (Status::WaitingPayment, Kind::Sell) => {
-                // Update order status
                 info!(
                     "Canceled order Id {}, {}",
                     order.id,
@@ -1133,48 +1164,53 @@ async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning
                         "maker (buyer) did not send their invoice in time"
                     }
                 );
-                (
-                    Some(Action::Canceled),
-                    Status::Canceled,
-                    edit_pubkeys_order(pool, &order).await,
-                )
+                (Some(Action::Canceled), Status::Canceled)
             }
-            _ => {
-                tracing::info!("Order Id {} not available for cancel", &order.id);
+            _ => unreachable!("statuses were matched above"),
+        };
+
+        // Strip the taker-side pubkeys only while the row is still the
+        // freshly reset one; a new take that landed since keeps its keys.
+        let edited_order = match cas_strip_taker_pubkeys(pool, &order, &target_status_str).await {
+            Ok(Some(edited)) => edited,
+            Ok(None) => {
+                tracing::warn!(
+                        "scheduler_timeout: order {} changed before taker keys were stripped; skipping publish",
+                        order.id
+                    );
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("Error editing pubkeys in order {} cancel: {}", order.id, e);
                 return;
             }
         };
 
-        // Get edited order to use for update_order_event
-        let edited_order = if let Ok(edited_order) = edited_order {
-            println!("Edited order: {:?}", edited_order);
-            edited_order
-        } else {
-            tracing::warn!("Error editing pubkeys in order {} cancel", order.id);
-            return;
-        };
-
         // Update order status
         if let Ok(order_updated) = update_order_event(keys, new_status, &edited_order).await {
-            // Notify users about order status changes - here order is updated
-            notify_users_canceled_order(&order_updated, &order, maker_action).await;
-            // trace new status
-            tracing::info!(
-                "Order Id {}: Reset to status {:?}",
-                &order_updated.id,
-                new_status
-            );
             let order_id = order_updated.id;
-            // Persist the new status. The bond slash/release
-            // has already run above (before any DB mutation
-            // that strips eligibility) — on persist failure
-            // the next tick retries this branch only; the
-            // slash is durable in `bonds.slashed_reason` and
-            // a re-entry sees no `Locked` bond (or an
-            // already-recorded slice child), so it is a
-            // no-op (no duplicate notify).
-            match order_updated.update(pool).await {
-                Ok(_) => {
+            // Persist only status + event_id with the reset-shape guard.
+            // The old full-row `order_updated.update` could overwrite a new
+            // take (buyer pubkeys, taken_at, hash) committed after the reset
+            // put the order back in the book.
+            match cas_persist_timeout_status_event(
+                pool,
+                order_id,
+                &target_status_str,
+                &new_status.to_string(),
+                &order_updated.event_id,
+                order_kind,
+            )
+            .await
+            {
+                Ok(true) => {
+                    // Notify users about order status changes - here order is updated
+                    notify_users_canceled_order(&order_updated, &order, maker_action).await;
+                    tracing::info!(
+                        "Order Id {}: Reset to status {:?}",
+                        &order_updated.id,
+                        new_status
+                    );
                     // Phase 7: a maker-responsible timeout
                     // cancels the order outright, terminating
                     // its range chain — resolve the range
@@ -1196,6 +1232,12 @@ async fn timeout_waiting_order<L: CancelLightning + bond::slash::SettleLightning
                         )
                         .await;
                     }
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        "scheduler_timeout: order {} changed before final persist; leaving the newer state alone",
+                        order_id
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(
