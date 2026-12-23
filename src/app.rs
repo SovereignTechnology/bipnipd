@@ -2324,6 +2324,43 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn known_user_with_an_explicit_index_below_one_is_rejected_and_told() {
+            let ctx = create_migrated_ctx().await;
+            for index in [0, -1] {
+                let event = create_test_unwrapped_message();
+                insert_user(&ctx, &event.identity, 5).await;
+                let message =
+                    Message::new_order(None, Some(1), Some(index), Action::NewOrder, None);
+
+                let result = check_trade_index(&ctx, &event, &message).await;
+                assert!(
+                    matches!(
+                        result,
+                        Err(MostroError::MostroCantDo(CantDoReason::InvalidTradeIndex))
+                    ),
+                    "index {index}: {result:?}"
+                );
+                assert_eq!(
+                    cant_do_reasons_for(&event.sender).await,
+                    vec![CantDoReason::InvalidTradeIndex],
+                    "index {index}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn known_full_privacy_user_may_send_index_zero() {
+            let ctx = create_migrated_ctx().await;
+            let mut event = create_test_unwrapped_message();
+            event.identity = event.sender;
+            insert_user(&ctx, &event.identity, 5).await;
+            let message = create_test_message(Action::NewOrder, Some(0));
+
+            let result = check_trade_index(&ctx, &event, &message).await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+
+        #[tokio::test]
         async fn unknown_user_with_index_zero_is_rejected() {
             let ctx = create_migrated_ctx().await;
             let event = create_test_unwrapped_message();

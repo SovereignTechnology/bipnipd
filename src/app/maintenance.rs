@@ -990,6 +990,56 @@ mod tests {
         );
     }
 
+    /// bipnip: a bond on a liquidity order counts while our node holds or owes something for it,
+    /// and a finished one never keeps the daemon off another node.
+    #[tokio::test]
+    async fn a_liquidity_bond_blocks_a_node_switch_only_while_it_needs_the_node() {
+        use crate::app::liquidity_bond::{
+            CLAIMED, FORFEITED, LOCKED, PAID, RELEASED, REQUESTED, SLASHED,
+        };
+        for (state, node_done, open) in [
+            (REQUESTED, true, true),
+            (LOCKED, true, true),
+            // The node still has to cancel it, or to settle it.
+            (RELEASED, false, true),
+            (SLASHED, false, true),
+            (CLAIMED, true, true),
+            (RELEASED, true, false),
+            // Settled and not claimed yet: any node can pay it on.
+            (SLASHED, true, false),
+            (PAID, true, false),
+            (FORFEITED, true, false),
+        ] {
+            let pool = pool().await;
+            sqlx::query(
+                "INSERT INTO liquidity_bonds (id, kind, order_id, payer_identity, \
+                 payer_trade_pubkey, amount_sat, payment_hash, preimage, invoice, state, \
+                 node_done, created_at) \
+                 VALUES ('bond', 'lease', 'offer', 'buyer', 'trade', 1000, 'hash', '', '', \
+                 ?1, ?2, 0)",
+            )
+            .bind(state)
+            .bind(node_done)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            let counters = drain_counters(&pool).await.unwrap();
+            assert_eq!(
+                counters.open_bonds,
+                u32::from(open),
+                "{state}, node_done = {node_done}"
+            );
+            node_identity_guard(&pool, "02aa", false).await.unwrap();
+            let decision = node_identity_guard(&pool, "02bb", false).await.unwrap();
+            assert_eq!(
+                decision.allows_boot(),
+                !open,
+                "{state}, node_done = {node_done}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn node_guard_override_records_new_pubkey_despite_open_escrow() {
         let pool = pool().await;

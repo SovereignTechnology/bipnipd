@@ -1709,6 +1709,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_release_is_not_repeated_for_an_invoice_the_node_has_deleted() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.forget(&bond.payment_hash);
+        release(&case.pool, &*case.node, bond.id).await.unwrap();
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn an_unpaid_bond_is_over_once_the_node_has_deleted_its_invoice() {
+        let case = Case::new().await;
+        case.node.forget(&case.bond().await.payment_hash);
+        refresh(&case.pool, &*case.node, RING, case.order)
+            .await
+            .unwrap();
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
     async fn a_claim_is_paid_once_to_the_recipient_for_the_exact_amount() {
         let case = Case::new().await;
         let bond = case.slash().await;

@@ -783,18 +783,34 @@ mod tests {
             order_action(ctx, msg, &event, &create_test_keys()).await
         }
 
+        /// The offline Nostr client fails the final broadcast, after the row is written.
+        fn accepted(result: Result<(), MostroError>) {
+            assert!(
+                matches!(result, Err(MostroInternalErr(ServiceError::NostrError(_)))),
+                "expected the order to reach publication: {result:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn an_order_with_index_zero_does_not_let_a_used_trade_key_back_in() {
+            init_globals();
+            let ctx = create_migrated_ctx().await;
+            let (identity, trade) = (create_test_keys(), create_test_keys());
+
+            accepted(check_and_order(&ctx, &identity, &trade, Some(4)).await);
+            let again = check_and_order(&ctx, &identity, &trade, Some(0)).await;
+            assert!(
+                matches!(again, Err(MostroCantDo(CantDoReason::InvalidTradeIndex))),
+                "a used trade key must be refused: {again:?}"
+            );
+            assert_eq!(order_count(&ctx).await, 1);
+        }
+
         #[tokio::test]
         async fn an_order_without_an_index_does_not_let_a_used_trade_key_back_in() {
             init_globals();
             let ctx = create_migrated_ctx().await;
             let (identity, trade) = (create_test_keys(), create_test_keys());
-            // The offline Nostr client fails the final broadcast, after the row is written.
-            let accepted = |result: Result<(), MostroError>| {
-                assert!(
-                    matches!(result, Err(MostroInternalErr(ServiceError::NostrError(_)))),
-                    "expected the order to reach publication: {result:?}"
-                );
-            };
 
             accepted(check_and_order(&ctx, &identity, &trade, Some(4)).await);
             // The identity key itself may order without an index.
