@@ -321,6 +321,7 @@ pub async fn apply_bond_resolution<L: SettleLightning + Send>(
     // settled, because that settle waits for LND. The order is terminal by
     // now, so meanwhile the reconcile sweep would release a range maker bond
     // that has no recorded slash.
+    // Drop-when: 2027-03-01 (review: does upstream still use a fixed order?)
     let mut sides = [
         (resolution.slash_seller, Side::Seller),
         (resolution.slash_buyer, Side::Buyer),

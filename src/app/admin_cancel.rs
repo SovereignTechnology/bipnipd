@@ -296,6 +296,7 @@ pub async fn admin_cancel_action(
     // below. A second admin cancel is rejected by the `Dispute` guard, and
     // until the solver's slash is recorded the sweep that closes finished
     // ranges would give the maker the whole bond back.
+    // Drop-when: 2027-03-01 (review: does upstream queue these too?)
     for destination in [event.sender, seller_pubkey, buyer_pubkey] {
         enqueue_order_msg(
             request_id,

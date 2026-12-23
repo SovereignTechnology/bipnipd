@@ -646,6 +646,7 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     // slice insert (`slash::record_maker_slice_slash`) requires a `Locked`
     // parent, so whichever of the two commits first shuts the other out: the
     // maker never gets the bond back while a share of it is still paid out.
+    // Drop-when: MostroP2P/mostro#1194 (upstream keeps a release and a slice slash apart)
     let released_at = Utc::now().timestamp();
     let claimed = sqlx::query(
         "UPDATE bonds SET state = ?, released_at = ? \
@@ -1736,6 +1737,7 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
     // read above owns the row, and a full-row write would erase it. A range
     // maker bond with slashed slices is released too: its HTLC is gone, and
     // the payout job ends the shares it can no longer fund.
+    // Drop-when: 2027-03-01 (review: is this write conditional upstream?)
     let released =
         sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state IN (?, ?)")
             .bind(BondState::Released.to_string())

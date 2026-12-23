@@ -228,6 +228,7 @@ pub async fn run_bond_payout_cycle(
 /// child must not request an invoice or attempt `send_payment`. A missing
 /// parent (should never happen) is treated as "skip" defensively. Non-child
 /// rows (`parent_bond_id IS NULL`) are never blocked.
+// Drop-when: MostroP2P/mostro#1194 (together with `end_slice_of_released_parent`)
 async fn child_payout_blocked_by_locked_parent(
     pool: &Pool<Sqlite>,
     bond: &Bond,
