@@ -986,6 +986,88 @@ mod handler_tests {
         assert!(taker.slashed_reason.is_some());
     }
 
+    /// The order can leave the dispute while the settle runs, by an earlier release
+    /// that the scheduler takes forward, say. Then nothing of the ruling is written,
+    /// and the solver must hear that.
+    #[tokio::test]
+    async fn a_ruling_that_comes_too_late_is_not_reported_as_done() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| {
+                sqlx::query("UPDATE orders SET status = 'settled-hold-invoice'")
+                    .execute(ctx.pool())
+                    .await
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "the solver must not be told it is done, got {result:?}"
+        );
+        let taker = Bond::by_id(ctx.pool(), taker.id).await.unwrap().unwrap();
+        assert_eq!(taker.state, BondState::Locked.to_string());
+        assert!(taker.slashed_reason.is_none());
+    }
+
+    /// Once the grace time is over, the scheduler may take an earlier release
+    /// forward. A settle that LND does not answer has given up by then, and the
+    /// solver can repeat the ruling.
+    #[tokio::test]
+    async fn a_settle_without_an_answer_ends_well_before_the_scheduler_takes_over() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, _) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let grace = crate::scheduler::UNMARKED_CLAIM_GRACE_SECS.unsigned_abs();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(grace / 2),
+            admin_settle_action_with_settle(
+                &ctx,
+                ruling(order.id, false, true),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| {
+                    // From here on only the timers move, and the clock jumps to the
+                    // next one. The database has its own, so not before.
+                    tokio::time::pause();
+                    std::future::pending().await
+                },
+            ),
+        )
+        .await;
+        tokio::time::resume();
+
+        let result = result.expect("the settle must not wait for ever");
+        assert!(
+            matches!(result, Err(MostroInternalErr(ServiceError::LnNodeError(_)))),
+            "got {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+    }
+
     /// The same rule as in `admin_cancel`: a bond preimage that does not open
     /// stops the ruling while the escrow is still held.
     #[tokio::test]
