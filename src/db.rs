@@ -6515,6 +6515,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_user_trade_index_never_goes_back() {
+        let pool = setup_users_db().await.unwrap();
+        insert_test_user(&pool, VALID_PUBKEY).await;
+
+        // 0 stands for a message without an index.
+        for (sent, kept) in [(5, 5), (0, 5), (3, 5), (5, 5), (6, 6)] {
+            let result =
+                super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), sent).await;
+            assert!(result.unwrap(), "Should return true for existing user");
+
+            let idx: (i64,) =
+                sqlx::query_as("SELECT last_trade_index FROM users WHERE pubkey = ?1")
+                    .bind(VALID_PUBKEY)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(idx.0, kept, "after index {sent}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_update_user_trade_index_nonexistent_user() {
         let pool = setup_users_db().await.unwrap();
 

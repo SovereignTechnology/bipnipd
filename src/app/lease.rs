@@ -2937,6 +2937,15 @@ mod tests {
         bonds_pass(ctx, now() + window + 1).await;
     }
 
+    /// This instance's account of how a lease ended, if it kept one.
+    async fn outcome_of(ctx: &AppContext, contract: &LeaseContract) -> Option<String> {
+        sqlx::query_scalar("SELECT result FROM liquidity_outcomes WHERE subject = ?")
+            .bind(contract.id())
+            .fetch_optional(ctx.pool())
+            .await
+            .unwrap()
+    }
+
     fn claim_of(contract: &LeaseContract, invoice: &str) -> Option<LeasePayload> {
         Some(LeasePayload::Invoice(LeaseInvoice {
             lease_id: contract.id(),
@@ -3134,6 +3143,54 @@ mod tests {
         assert_eq!(status(&ctx, id).await, OPENED);
         assert_eq!(bond_state(&ctx, id).await, liquidity_bond::SLASHED);
         assert_eq!(node.hold(&hash), Some(HoldState::Settled));
+    }
+
+    #[tokio::test]
+    async fn a_bond_whose_payment_had_gone_back_is_not_called_taken() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        let (seller, buyer) = (Party::new(), Party::new());
+        let (id, contract, hash) = bonded_opened(&ctx, &seller, &buyer).await;
+        node.announce(&node_of(&seller), &node_of(&buyer), 2_000_000, &reported());
+        node.time_out(&hash);
+        window_end(&ctx).await;
+        pass_at(&ctx, now()).await;
+        assert_eq!(bond_state(&ctx, id).await, liquidity_bond::RELEASED);
+        assert_eq!(count(&seller, Action::LeaseBondClaim).await, 0);
+        assert_eq!(outcome_of(&ctx, &contract).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_seller_hears_of_a_taken_bond_once_the_node_has_settled_it() {
+        // The node settles it later, or the payment has gone back by then.
+        for settled in [true, false] {
+            let ctx = ctx().await;
+            let (seller, buyer) = (Party::new(), Party::new());
+            let (id, contract, hash) = bonded_opened(&ctx, &seller, &buyer).await;
+            let at = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
+
+            // The verdict falls, and the node does not answer the settle: nothing is known yet.
+            let unsure = testing::MockNode::new();
+            unsure.announce(&node_of(&seller), &node_of(&buyer), 2_000_000, &reported());
+            unsure.set_settle_unanswered(true);
+            bond_pass(ctx.pool(), &*unsure, at).await.unwrap();
+            pass_at(&ctx, at).await;
+            assert_eq!(bond_state(&ctx, id).await, liquidity_bond::SLASHED);
+            assert_eq!(count(&seller, Action::LeaseBondClaim).await, 0);
+            assert_eq!(outcome_of(&ctx, &contract).await, None);
+
+            if !settled {
+                testing::shared().time_out(&hash);
+            }
+            bonds_pass(&ctx, at).await;
+            // The seller is told by the pass that needs no node, once.
+            pass_at(&ctx, at).await;
+            pass_at(&ctx, at + 60).await;
+            let told = count(&seller, Action::LeaseBondClaim).await;
+            assert_eq!(told, usize::from(settled));
+            let outcome = outcome_of(&ctx, &contract).await;
+            assert_eq!(outcome.as_deref(), settled.then_some("slashed"));
+        }
     }
 
     #[tokio::test]

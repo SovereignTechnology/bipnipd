@@ -1017,6 +1017,8 @@ pub(crate) mod testing {
         down: bool,
         /// True when the node says it is not synced to chain and graph yet.
         unsynced: bool,
+        /// True when settles are not answered, while everything else is.
+        settle_unanswered: bool,
         pay_outcome: Option<PaymentState>,
     }
 
@@ -1064,6 +1066,11 @@ pub(crate) mod testing {
             inner.holds.insert(hash.to_string(), HoldState::Canceled);
         }
 
+        /// The node deletes a cancelled invoice, as LND can be set to.
+        pub(crate) fn forget(&self, hash: &str) {
+            self.inner.lock().expect("node").holds.remove(hash);
+        }
+
         pub(crate) fn hold(&self, hash: &str) -> Option<HoldState> {
             self.inner.lock().expect("node").holds.get(hash).copied()
         }
@@ -1084,6 +1091,11 @@ pub(crate) mod testing {
 
         pub(crate) fn set_down(&self, down: bool) {
             self.inner.lock().expect("node").down = down;
+        }
+
+        /// The node stops answering settles, or answers them again.
+        pub(crate) fn set_settle_unanswered(&self, unanswered: bool) {
+            self.inner.lock().expect("node").settle_unanswered = unanswered;
         }
 
         /// What the next payments end as; `None` means they succeed.
@@ -1158,13 +1170,14 @@ pub(crate) mod testing {
                 .holds
                 .get(payment_hash)
                 .copied()
-                .ok_or(BackendError::Rejected("no such invoice".into()))
+                // LND's own words.
+                .ok_or(BackendError::Rejected("unable to locate invoice".into()))
         }
 
         async fn settle_hold_invoice(&self, preimage: &str) -> Result<(), BackendError> {
             use bitcoin::hex::FromHex;
             let mut inner = self.inner.lock().expect("node");
-            if inner.down {
+            if inner.down || inner.settle_unanswered {
                 return Err(down());
             }
             let bytes = <[u8; 32]>::from_hex(preimage)
@@ -1606,7 +1619,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(taken);
+        assert!(!taken, "the node has not settled it yet");
         assert_eq!(case.state().await, (SLASHED.to_string(), false));
         // Not settled yet: a claim has to wait.
         let (claim_invoice, _) = invoice(owed_msat(), 3_600);
@@ -1647,6 +1660,33 @@ mod tests {
             CantDoReason::IsNotYourOrder
         );
         assert!(case.node.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_bond_is_not_taken_when_its_payment_had_already_gone_back() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.time_out(&bond.payment_hash);
+        let taken = slash(&case.pool, &*case.node, bond.id, &key(), &key(), now())
+            .await
+            .unwrap();
+        assert!(!taken);
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
+    }
+
+    #[tokio::test]
+    async fn a_settle_is_not_repeated_for_an_invoice_the_node_has_deleted() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.set_down(true);
+        slash(&case.pool, &*case.node, bond.id, &key(), &key(), now())
+            .await
+            .unwrap();
+        // The payment went back meanwhile, and this node deletes cancelled invoices.
+        case.node.forget(&bond.payment_hash);
+        case.node.set_down(false);
+        case.pass(now()).await;
+        assert_eq!(case.state().await, (RELEASED.to_string(), true));
     }
 
     #[tokio::test]

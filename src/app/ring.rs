@@ -2658,6 +2658,16 @@ mod tests {
         }
     }
 
+    /// This instance's account of the channel `opener` owed the next member.
+    async fn outcome_of(ctx: &AppContext, ring: &Ring, opener: &Party) -> String {
+        sqlx::query_scalar("SELECT result FROM liquidity_outcomes WHERE subject = ? AND node_a = ?")
+            .bind(ring.id())
+            .bind(node_of(opener))
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap()
+    }
+
     fn claim_with(ring_id: String, invoice: &str) -> Option<RingPayload> {
         Some(RingPayload::Invoice(RingInvoice {
             ring_id,
@@ -3018,6 +3028,64 @@ mod tests {
                 bond.recipient_identity,
                 Some(owed.identity.public_key().to_hex())
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_channel_stays_missing_when_the_bonds_payment_had_gone_back() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+        // a opens, which the graph shows. b does not, and there is nothing left to take from it.
+        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        node.announce(&node_of(a), &node_of(b), 2_000_000, &outpoint(1));
+        node.time_out(&bond_hash(b).await);
+        bonds_pass(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::RELEASED; 2]
+        );
+        assert!(closed_of(a).await.slashed.is_empty());
+        assert_eq!(outcome_of(&ctx, &ring, a).await, "opened");
+        assert_eq!(outcome_of(&ctx, &ring, b).await, "missing");
+    }
+
+    #[tokio::test]
+    async fn a_ring_closes_once_the_node_has_settled_every_bond_it_takes() {
+        // The node settles it later, or the payment has gone back by then.
+        for settled in [true, false] {
+            let ctx = ctx().await;
+            let parties = [Party::bonded(), Party::new()];
+            let (id, ring, _) = bonded(&ctx, &parties).await;
+            let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+            report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+            report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+
+            // The verdict falls, and the node does not answer the settle: whether b's bond is
+            // taken is not known yet, so nobody is told anything.
+            let end = ring.window_ends_at();
+            let unsure = MockNode::new();
+            unsure.set_settle_unanswered(true);
+            bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+            pass_at(&ctx, end).await;
+            assert_eq!(status(&ctx, id).await, OPEN);
+            assert_eq!(a.count(Action::RingClosed).await, 0);
+
+            if !settled {
+                testing::shared().time_out(&bond_hash(b).await);
+            }
+            bonds_pass(&ctx, end).await;
+            // No node call is owed any more, so only the pass without a node can end the ring.
+            assert!(!bond_work(ctx.pool()).await.unwrap());
+            pass_at(&ctx, end).await;
+            assert_eq!(status(&ctx, id).await, PARTIAL);
+            let closed = closed_of(a).await;
+            assert_eq!(closed.slashed, if settled { vec![1] } else { vec![] });
+            assert_eq!(closed.owed_a_bond(&ring, 0), settled);
+            assert_eq!(outcome_of(&ctx, &ring, b).await, "missing");
         }
     }
 
