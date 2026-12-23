@@ -3749,7 +3749,7 @@ mod tests {
     }
 
     /// Close every range found stranded, as the sweep does on its second pass.
-    async fn sweep(pool: &Pool<Sqlite>, ln: &StubSettle) -> usize {
+    async fn sweep(pool: &Pool<Sqlite>, ln: &Arc<StubSettle>) -> usize {
         let roots = collect_stranded_range_maker_roots(pool)
             .await
             .unwrap_or_default();
