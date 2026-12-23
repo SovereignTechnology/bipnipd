@@ -57,11 +57,12 @@ use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use super::db::{
-    find_active_bonds_for_order, find_child_slashes_for_parent, find_maker_bond_for_order,
-    find_range_root_order,
+    find_active_bonds_for_order, find_bond_by_id, find_child_slashes_for_parent,
+    find_maker_bond_for_order, find_range_root_order,
 };
 use super::flow::{
-    release_bond, release_bonds_for_order_or_warn, release_taker_bonds_for_order_or_warn,
+    release_bond, release_bonds_for_order_or_warn, release_locked_bond_if_no_slices,
+    release_taker_bonds_for_order_or_warn, LazyLndCancel, ReleaseBondOutcome,
 };
 use super::math::compute_node_share;
 use super::model::Bond;
@@ -1106,7 +1107,7 @@ pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + Send>(
     ln_client: &mut L,
     order: &Order,
 ) -> Result<(), MostroError> {
-    let Some(parent) = find_maker_bond_for_order(pool, order).await? else {
+    let Some(mut parent) = find_maker_bond_for_order(pool, order).await? else {
         return Ok(());
     };
     // Idempotent: act only on a still-`Locked` parent. A prior close (or a
@@ -1116,7 +1117,7 @@ pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + Send>(
     }
 
     let root = find_range_root_order(pool, order.clone()).await?;
-    let slice_children: Vec<Bond> = if root.max_amount.is_some() {
+    let mut slice_children: Vec<Bond> = if root.max_amount.is_some() {
         find_child_slashes_for_parent(pool, parent.id)
             .await?
             .into_iter()
@@ -1131,11 +1132,47 @@ pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + Send>(
     // settle. The refund below is recomputed authoritatively *inside* the
     // close transaction — this read can be stale (a concurrent slice slash may
     // commit between here and the CAS).
-    let snapshot_slashed: i64 = slice_children.iter().map(|c| c.amount_sats).sum();
-    if snapshot_slashed == 0 {
-        // Nothing was ever slashed across the whole range (or non-range
-        // happy path): release the bond back to the maker.
-        return release_bond(pool, &parent).await;
+    let mut snapshot_slashed: i64 = slice_children.iter().map(|c| c.amount_sats).sum();
+    let mut release_attempts = 0usize;
+    while snapshot_slashed == 0 {
+        // Claim the release with the 0-children check IN the same statement
+        // as the Locked->Released CAS. If a slice slash commits after our
+        // snapshot read, the guard misses (StateMoved) and we re-read the
+        // children and settle below instead of releasing a parent whose
+        // child is PendingPayout.
+        let mut ln = LazyLndCancel::default();
+        match release_locked_bond_if_no_slices(pool, &parent, &mut ln).await? {
+            ReleaseBondOutcome::Released | ReleaseBondOutcome::AlreadyTerminal => return Ok(()),
+            ReleaseBondOutcome::StateMoved => {}
+        }
+        let Some(fresh) = find_bond_by_id(pool, parent.id).await? else {
+            return Ok(());
+        };
+        if fresh.state != BondState::Locked.to_string() {
+            return Ok(());
+        }
+        parent = fresh;
+        slice_children = if root.max_amount.is_some() {
+            find_child_slashes_for_parent(pool, parent.id)
+                .await?
+                .into_iter()
+                .filter(|c| c.child_order_id.is_some())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        snapshot_slashed = slice_children.iter().map(|c| c.amount_sats).sum();
+        if snapshot_slashed == 0 {
+            release_attempts += 1;
+            if release_attempts >= 3 {
+                warn!(
+                    bond_id = %parent.id,
+                    order_id = %parent.order_id,
+                    "range close: release CAS kept missing with no slice rows; leaving Locked for retry"
+                );
+                return Ok(());
+            }
+        }
     }
 
     // ≥1 slice slashed: settle the whole HTLC once. Settle BEFORE the CAS so
@@ -3394,6 +3431,55 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn range_close_release_cas_loses_to_a_late_slice_slash() {
+        // Interleaving: close snapshots 0 children, then a slice slash
+        // commits (child PendingPayout) before the release UPDATE runs. The
+        // NOT EXISTS guard must make the release CAS miss (parent stays
+        // Locked) and the close must proceed to settle + refund instead of
+        // releasing a parent whose child would still be paid out.
+        let pool = setup_pool().await;
+        let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
+        insert_range_order_row(&pool, &root).await;
+        let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+
+        // The late child lands while the close's in-memory snapshot is 0.
+        assert!(record_maker_slice_slash(
+            &pool,
+            &root,
+            &root,
+            &parent,
+            BondSlashReason::LostDispute,
+            0.5,
+        )
+        .await
+        .unwrap());
+
+        let mut cancel = LazyLndCancel::default();
+        let outcome = release_locked_bond_if_no_slices(&pool, &parent, &mut cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            ReleaseBondOutcome::StateMoved,
+            "guarded release must miss once a child exists"
+        );
+        let still = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(still.state, BondState::Locked.to_string());
+
+        let stub = StubSettle::new();
+        resolve_range_maker_bond_at_close(&pool, &mut stub.clone(), &root)
+            .await
+            .unwrap();
+        assert_eq!(stub.calls(), vec![stub_preimage()]);
+        let p = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(p.state, BondState::Slashed.to_string());
+        let children = find_child_slashes_for_parent(&pool, parent.id)
+            .await
+            .unwrap();
+        assert_eq!(children.len(), 2, "late slice child + maker refund row");
     }
 
     #[tokio::test]
