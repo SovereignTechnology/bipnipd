@@ -293,9 +293,9 @@ pub async fn admin_cancel_action(
     // The escrow is already refunded and the order already `CanceledByAdmin`
     // by this point, so the notices are queued, as `admin_settle` does, and
     // not sent from here: nothing may delay or skip the bond resolution
-    // below. A second admin cancel is rejected by the `Dispute` guard, and
-    // until the solver's slash is recorded the sweep that closes finished
-    // ranges would give the maker the whole bond back.
+    // below. A second admin cancel is rejected by the `Dispute` guard, and the
+    // sweep that closes finished ranges gives the maker the whole bond back
+    // when it finds no slash recorded on its second pass.
     // Drop-when: 2027-03-01 (review: does upstream queue these too?)
     for destination in [event.sender, seller_pubkey, buyer_pubkey] {
         enqueue_order_msg(

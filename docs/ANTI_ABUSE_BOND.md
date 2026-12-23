@@ -2078,6 +2078,9 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
   descendant) is in a terminal status and re-invokes the (idempotent) close
   for each. A legitimately-open range — whose maker bond is `Locked` by
   design — is never touched, since at least one descendant is non-terminal.
+  Nor is one that the pass before did not find finished too: a handler commits
+  the terminal status first and records its slash right after, and a release
+  between the two would lose that slash.
   So a close failure **no longer relies solely on the CLTV safety net**; the
   sweep is the primary recovery and CLTV is the last-resort backstop. The
   range-tree terminality check walks `range_parent_id` downward with a

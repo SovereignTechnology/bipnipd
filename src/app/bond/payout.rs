@@ -280,6 +280,13 @@ async fn end_slice_of_released_parent(pool: &Pool<Sqlite>, bond: &Bond) -> Resul
             amount_sats = bond.amount_sats,
             "bond payout: the parent bond was released before it was settled; the slice slash is lost"
         );
+    } else if bond.payout_payment_hash.is_some() {
+        // On every pass, until the operator has settled the row.
+        warn!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            "bond payout: the parent bond is not settled, but this share has a payment; check in LND whether it was paid"
+        );
     }
     Ok(())
 }
@@ -395,14 +402,17 @@ fn counterparty_share_sats(bond: &Bond) -> Result<i64, MostroError> {
 /// landed between this scheduler's `bond.payout_invoice.is_none()`
 /// snapshot and the UPDATE below, we must not flip the row to
 /// `Forfeited` and silently discard their bolt11 — on the next tick
-/// `pay_counterparty` will take over and route the funds.
+/// `pay_counterparty` will take over and route the funds. `slashed_at` must
+/// still be the one the deadline was judged by: a range close sets it anew.
 async fn forfeit_bond(pool: &Pool<Sqlite>, bond: &Bond) -> Result<(), MostroError> {
     let result = sqlx::query(
-        "UPDATE bonds SET state = ? WHERE id = ? AND state = ? AND payout_invoice IS NULL",
+        "UPDATE bonds SET state = ? \
+         WHERE id = ? AND state = ? AND payout_invoice IS NULL AND slashed_at IS ?",
     )
     .bind(BondState::Forfeited.to_string())
     .bind(bond.id)
     .bind(BondState::PendingPayout.to_string())
+    .bind(bond.slashed_at)
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
@@ -418,7 +428,7 @@ async fn forfeit_bond(pool: &Pool<Sqlite>, bond: &Bond) -> Result<(), MostroErro
         info!(
             bond_id = %bond.id,
             order_id = %bond.order_id,
-            "forfeit: counterparty invoice landed concurrently; payout will continue on next tick"
+            "forfeit: an invoice or a new claim window landed concurrently; payout will continue on next tick"
         );
     }
     Ok(())
@@ -2314,6 +2324,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after.0, BondState::Forfeited.to_string());
+    }
+
+    /// A range close starts the claim window of its shares anew. A pass that
+    /// read the row before must not forfeit it on the old one.
+    #[tokio::test]
+    async fn forfeit_bond_skips_when_the_claim_window_started_anew() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        let now = Utc::now().timestamp();
+        let long_ago = now - 30 * 86_400;
+        let bond = pending_payout_bond(order_id, taker_pk(), 10_000, 5_000, long_ago, None, None);
+        let bond = create_bond(&pool, bond).await.unwrap();
+        sqlx::query("UPDATE bonds SET slashed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(bond.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        forfeit_bond(&pool, &bond).await.unwrap();
+
+        let after = find_bond_by_id(&pool, bond.id).await.unwrap().unwrap();
+        assert_eq!(after.state, BondState::PendingPayout.to_string());
     }
 
     #[tokio::test]

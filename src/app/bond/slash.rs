@@ -319,8 +319,8 @@ pub async fn apply_bond_resolution<L: SettleLightning + Send>(
 
     // A range maker's slice slash is recorded before the taker's bond is
     // settled, because that settle waits for LND. The order is terminal by
-    // now, so meanwhile the reconcile sweep would release a range maker bond
-    // that has no recorded slash.
+    // now, and the reconcile sweep releases a range maker bond that still has
+    // no recorded slash after a long wait or a restart.
     // Drop-when: 2027-03-01 (review: does upstream still use a fixed order?)
     let mut sides = [
         (resolution.slash_seller, Side::Seller),
@@ -330,48 +330,68 @@ pub async fn apply_bond_resolution<L: SettleLightning + Send>(
         sides.reverse();
     }
 
+    // The ruling cannot be repeated once the dispute is closed, so a side whose
+    // slash cannot be recorded must not take the other side's with it.
+    let mut failed = false;
     for (flag, side) in sides {
         if !flag {
             continue;
         }
-        // No-op if no Locked bond resolves: validation should have run
-        // before any trade-side mutation. Reaching here with a missing bond
-        // means a concurrent path raced between validate and apply — the
-        // release sweep below handles whatever remains safely.
-        let Some(target) = resolve_slash_target(pool, order, &active, side, is_range).await? else {
-            continue;
-        };
-        if is_range && side_is_maker(order, side)? {
-            // Phase 6: the maker bond on a range order is slashed
-            // proportionally per slice — record a child row and leave the
-            // parent HTLC `Locked`. The single settle happens at range close
-            // (`resolve_range_maker_bond_at_close`, called by the admin
-            // handler right after this returns). Only notify when this call
-            // actually inserted the child row — an idempotent re-run must
-            // not re-notify the maker for a slice already slashed.
-            let root = find_range_root_order(pool, order.clone()).await?;
-            let inserted =
-                record_maker_slice_slash(pool, order, &root, &target, reason, node_share_pct)
-                    .await?;
-            if inserted {
-                if let Some(child) = find_slice_slash_child(pool, target.id, order.id).await? {
-                    notify_rows.push(child);
+        let recorded: Result<(), MostroError> = async {
+            // No-op if no Locked bond resolves: validation should have run
+            // before any trade-side mutation. Reaching here with a missing bond
+            // means a concurrent path raced between validate and apply — the
+            // release sweep below handles whatever remains safely.
+            let Some(target) = resolve_slash_target(pool, order, &active, side, is_range).await?
+            else {
+                return Ok(());
+            };
+            if is_range && side_is_maker(order, side)? {
+                // Phase 6: the maker bond on a range order is slashed
+                // proportionally per slice — record a child row and leave the
+                // parent HTLC `Locked`. The single settle happens at range close
+                // (`resolve_range_maker_bond_at_close`, called by the admin
+                // handler right after this returns). Only notify when this call
+                // actually inserted the child row — an idempotent re-run must
+                // not re-notify the maker for a slice already slashed.
+                let root = find_range_root_order(pool, order.clone()).await?;
+                let inserted =
+                    record_maker_slice_slash(pool, order, &root, &target, reason, node_share_pct)
+                        .await?;
+                if inserted {
+                    if let Some(child) = find_slice_slash_child(pool, target.id, order.id).await? {
+                        notify_rows.push(child);
+                    }
+                }
+            } else {
+                // Taker bond, or a non-range maker bond (Phase 2/5): settle the
+                // HTLC inline. Skip the release sweep regardless of outcome —
+                // a failed settle leaves the bond `PendingSettle` for the retry
+                // job, never released. Queue a notice only when this call
+                // finished the slash.
+                let recipient = payout_recipient_of(order, &target, reason);
+                let slashed =
+                    slash_one(pool, ln_client, &target, reason, node_share_pct, recipient).await?;
+                slashed_ids.insert(target.id);
+                if slashed {
+                    notify_rows.push(target.clone());
                 }
             }
-        } else {
-            // Taker bond, or a non-range maker bond (Phase 2/5): settle the
-            // HTLC inline. Skip the release sweep regardless of outcome —
-            // a failed settle leaves the bond `PendingSettle` for the retry
-            // job, never released. Queue a notice only when this call
-            // finished the slash.
-            let recipient = payout_recipient_of(order, &target, reason);
-            let slashed =
-                slash_one(pool, ln_client, &target, reason, node_share_pct, recipient).await?;
-            slashed_ids.insert(target.id);
-            if slashed {
-                notify_rows.push(target.clone());
-            }
+            Ok(())
         }
+        .await;
+        if let Err(e) = recorded {
+            error!(
+                order_id = %order.id,
+                ?side,
+                "apply_bond_resolution: the slash of one side could not be recorded: {}", e
+            );
+            failed = true;
+        }
+    }
+    if failed {
+        // That side's bond may be one of those released below: keep them all.
+        return Ok(notify_rows);
     }
 
     // Release the non-slashed bonds attached to this order. For a range
@@ -1387,8 +1407,27 @@ async fn collect_stranded_range_maker_roots(
     Ok(stranded)
 }
 
-/// Reconciliation sweep (testable core): retry the settle-at-close for every
-/// stranded range maker bond, returning how many resolved without error.
+/// The stranded ranges that the last pass found too; `seen` then holds what this
+/// pass found.
+///
+/// A handler commits the terminal status first and records the slash it brings
+/// right after. A range found finished for the first time may be between the
+/// two, and releasing its bond now would leave that slash nothing to come from.
+// Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+async fn stranded_since_last_pass(
+    pool: &Pool<Sqlite>,
+    seen: &mut HashSet<Uuid>,
+) -> Result<Vec<Order>, MostroError> {
+    let mut stranded = collect_stranded_range_maker_roots(pool).await?;
+    let found = stranded.iter().map(|root| root.id).collect();
+    let before = std::mem::replace(seen, found);
+    stranded.retain(|root| before.contains(&root.id));
+    Ok(stranded)
+}
+
+/// Reconciliation sweep (testable core): retry the settle-at-close for the
+/// range maker bond of each of `roots`, returning how many resolved without
+/// error.
 ///
 /// `resolve_range_maker_bond_at_close` is idempotent (a CAS `Locked →
 /// Slashed`), so re-invoking it is safe whether the prior close half-finished
@@ -1397,16 +1436,10 @@ async fn collect_stranded_range_maker_roots(
 pub(crate) async fn reconcile_stranded_range_maker_bonds_with<L: SettleLightning + Send>(
     pool: &Pool<Sqlite>,
     ln_client: &mut L,
+    roots: &[Order],
 ) -> usize {
-    let roots = match collect_stranded_range_maker_roots(pool).await {
-        Ok(r) => r,
-        Err(e) => {
-            warn!("reconcile_sweep: scan for stranded maker bonds failed: {e}");
-            return 0;
-        }
-    };
     let mut resolved = 0;
-    for order in &roots {
+    for order in roots {
         match resolve_range_maker_bond_at_close(pool, ln_client, order).await {
             Ok(()) => resolved += 1,
             Err(e) => warn!(
@@ -1419,20 +1452,21 @@ pub(crate) async fn reconcile_stranded_range_maker_bonds_with<L: SettleLightning
 }
 
 /// Reconciliation sweep (scheduler entry point): scan for range maker bonds
-/// stranded `Locked` after a failed close and retry each one. Opens a single
-/// `LndConnector` for the batch, and only when there is at least one stranded
+/// stranded `Locked` after a failed close and retry each one that the last pass
+/// found too (`seen`, see [`stranded_since_last_pass`]). Opens a single
+/// `LndConnector` for the batch, and only when there is at least one such
 /// bond — the common case (no stranded bond) costs one indexed query and
 /// never touches LND.
-pub async fn reconcile_stranded_range_maker_bonds(pool: &Pool<Sqlite>) {
+pub async fn reconcile_stranded_range_maker_bonds(pool: &Pool<Sqlite>, seen: &mut HashSet<Uuid>) {
     // Cheap pre-check so an idle node never opens LND just to find nothing.
-    match collect_stranded_range_maker_roots(pool).await {
+    let roots = match stranded_since_last_pass(pool, seen).await {
         Ok(roots) if roots.is_empty() => return,
-        Ok(_) => {}
+        Ok(roots) => roots,
         Err(e) => {
             warn!("reconcile_sweep: scan for stranded maker bonds failed: {e}");
             return;
         }
-    }
+    };
     let mut ln = match LndConnector::new().await {
         Ok(l) => l,
         Err(e) => {
@@ -1440,7 +1474,7 @@ pub async fn reconcile_stranded_range_maker_bonds(pool: &Pool<Sqlite>) {
             return;
         }
     };
-    let resolved = reconcile_stranded_range_maker_bonds_with(pool, &mut ln).await;
+    let resolved = reconcile_stranded_range_maker_bonds_with(pool, &mut ln, &roots).await;
     if resolved > 0 {
         info!(
             resolved,
@@ -3714,6 +3748,89 @@ mod tests {
         assert_eq!(ln.slices_at_settle, vec![1]);
     }
 
+    /// Close every range found stranded, as the sweep does on its second pass.
+    async fn sweep(pool: &Pool<Sqlite>, ln: &StubSettle) -> usize {
+        let roots = collect_stranded_range_maker_roots(pool)
+            .await
+            .unwrap_or_default();
+        reconcile_stranded_range_maker_bonds_with(pool, &mut ln.clone(), &roots).await
+    }
+
+    /// The dispute is closed, so nobody can repeat the ruling: a side that
+    /// cannot be recorded must not cost the other side its slash.
+    #[tokio::test]
+    async fn one_side_that_cannot_be_recorded_does_not_cost_the_other_slash() {
+        // The maker is the buyer here, so its slice comes first.
+        let pool = setup_pool().await;
+        let root = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
+        insert_range_order_row(&pool, &root).await;
+        let maker = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        let mut taker = Bond::new_requested(root.id, taker_pk().to_string(), BondRole::Taker, 1000);
+        taker.state = BondState::Locked.to_string();
+        taker.preimage = Some(stub_preimage());
+        let taker = taker.create(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TRIGGER running_total_fails BEFORE UPDATE OF slashed_share_sats ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected running total failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let both = BondResolution {
+            slash_seller: true,
+            slash_buyer: true,
+        };
+        let mut ln = StubSettle::new();
+        let slashed =
+            apply_bond_resolution(&pool, &mut ln, &root, &both, BondSlashReason::LostDispute)
+                .await
+                .unwrap();
+
+        // The taker is told, and its bond is on its way to the winner.
+        let slashed: Vec<Uuid> = slashed.iter().map(|bond| bond.id).collect();
+        assert_eq!(slashed, vec![taker.id]);
+        let taker = find_bond_by_id(&pool, taker.id).await.unwrap().unwrap();
+        assert_eq!(taker.state, BondState::PendingPayout.to_string());
+        // The maker's bond is still there for its slice.
+        let maker = find_bond_by_id(&pool, maker.id).await.unwrap().unwrap();
+        assert_eq!(maker.state, BondState::Locked.to_string());
+    }
+
+    /// `admin_cancel` ends the order first and records the slash right after. A
+    /// sweep between the two must leave the bond alone.
+    #[tokio::test]
+    async fn the_sweep_leaves_a_range_that_has_just_finished_to_its_handler() {
+        let pool = setup_pool().await;
+        let mut root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
+        root.status = Status::CanceledByAdmin.to_string();
+        insert_range_order_row(&pool, &root).await;
+        let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        let stub = StubSettle::new();
+        let mut seen = HashSet::new();
+
+        let roots = stranded_since_last_pass(&pool, &mut seen).await.unwrap();
+        reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone(), &roots).await;
+        let recorded = record_maker_slice_slash(
+            &pool,
+            &root,
+            &root,
+            &parent,
+            BondSlashReason::LostDispute,
+            0.5,
+        )
+        .await
+        .unwrap();
+        assert!(recorded, "the bond was still there for the slash");
+
+        // Say the handler stopped there: the next pass finishes the range.
+        let roots = stranded_since_last_pass(&pool, &mut seen).await.unwrap();
+        reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone(), &roots).await;
+        assert_eq!(stub.calls(), vec![stub_preimage()], "settled, not released");
+        let p = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(p.state, BondState::Slashed.to_string());
+    }
+
     /// A slice slashed after the close looked for slashes: the release is
     /// refused, and the next sweep settles the bond and refunds the rest.
     #[tokio::test]
@@ -3738,10 +3855,7 @@ mod tests {
         release_bond(&pool, &parent).await.unwrap();
 
         let stub = StubSettle::new();
-        assert_eq!(
-            reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await,
-            1
-        );
+        assert_eq!(sweep(&pool, &stub).await, 1);
         assert_eq!(stub.calls(), vec![stub_preimage()], "settled once");
         let p = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
         assert_eq!(p.state, BondState::Slashed.to_string());
@@ -4023,7 +4137,7 @@ mod tests {
         // The sweep finds the stranded parent (range tree fully terminal) and
         // retries the close with a healthy LND stub.
         let healthy = StubSettle::new();
-        let resolved = reconcile_stranded_range_maker_bonds_with(&pool, &mut healthy.clone()).await;
+        let resolved = sweep(&pool, &healthy).await;
         assert_eq!(resolved, 1, "exactly one stranded parent resolved");
         assert_eq!(healthy.calls(), vec![stub_preimage()], "HTLC settled once");
 
@@ -4055,7 +4169,7 @@ mod tests {
         let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
 
         let stub = StubSettle::new();
-        let resolved = reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await;
+        let resolved = sweep(&pool, &stub).await;
         assert_eq!(resolved, 0, "an open range must not be swept");
         assert!(stub.calls().is_empty(), "no HTLC touched");
         let p = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
@@ -4103,7 +4217,7 @@ mod tests {
         .unwrap();
 
         let stub = StubSettle::new();
-        let resolved = reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await;
+        let resolved = sweep(&pool, &stub).await;
 
         // The good root was still processed despite the bad root.
         assert_eq!(resolved, 1, "the valid stranded root must still resolve");
@@ -5308,23 +5422,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_with_returns_zero_when_scan_query_fails() {
-        // A DB failure on the very scan for stranded bonds (not a per-root
-        // failure) must be logged and yield zero resolved, never panic or
-        // propagate.
-        let pool = setup_pool().await;
-        sqlx::query("DROP TABLE bonds")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let stub = StubSettle::new();
-
-        let resolved = reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await;
-
-        assert_eq!(resolved, 0);
-    }
-
-    #[tokio::test]
     async fn reconcile_with_logs_and_continues_when_a_root_close_errors() {
         // A per-root close failure must be logged and the sweep must move
         // on (report it as not-resolved) rather than propagate — the next
@@ -5357,7 +5454,7 @@ mod tests {
         .unwrap();
 
         let stub = StubSettle::new();
-        let resolved = reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await;
+        let resolved = sweep(&pool, &stub).await;
 
         assert_eq!(
             resolved, 0,
@@ -5378,7 +5475,7 @@ mod tests {
         // must hold even though `MOSTRO_CONFIG` is never initialized in
         // this test binary.
         let pool = setup_pool().await;
-        reconcile_stranded_range_maker_bonds(&pool).await;
+        reconcile_stranded_range_maker_bonds(&pool, &mut HashSet::new()).await;
     }
 
     #[tokio::test]
@@ -5391,7 +5488,7 @@ mod tests {
             .await
             .unwrap();
 
-        reconcile_stranded_range_maker_bonds(&pool).await;
+        reconcile_stranded_range_maker_bonds(&pool, &mut HashSet::new()).await;
     }
 
     // ── Settle retry of recorded slashes ────────────────────────────────────
