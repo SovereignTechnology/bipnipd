@@ -476,6 +476,7 @@ async fn admin_cancel_pending_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::bond::{Bond, BondRole, BondState};
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::lightning::LndConnector;
     use sqlx::SqlitePool;
@@ -936,9 +937,10 @@ mod tests {
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
     /// invoice hash. The dispute row is moved to `SellerRefunded` and the
-    /// order to `CanceledByAdmin`. The notices are queued, never sent from
-    /// here: a slow or unreachable relay must not hold up the bond resolution
-    /// that follows them.
+    /// order to `CanceledByAdmin`, and the handler runs to completion even
+    /// though the DM fan-out fails here (no process-global Nostr client) —
+    /// notifications are best effort precisely so a relay failure can't skip
+    /// the bond resolution that follows them.
     #[tokio::test]
     async fn seller_dispute_without_hash_refunds_and_cancels() {
         let pool = setup_pool().await;
@@ -957,13 +959,19 @@ mod tests {
             .unwrap()
             .id;
 
-        let event = admin_event(admin.public_key());
-        let result = admin_cancel_action(&ctx, cancel_msg(order.id), &event, &admin, &mut ln).await;
+        let result = admin_cancel_action(
+            &ctx,
+            cancel_msg(order.id),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+        )
+        .await;
 
-        assert!(result.is_ok(), "{result:?}");
-        for party in [event.sender, seller, buyer] {
-            assert_eq!(queued_actions_for(party).await, vec![Action::AdminCanceled]);
-        }
+        assert!(
+            result.is_ok(),
+            "a failed DM must not abort the handler before bond resolution: {result:?}"
+        );
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored_order.status, Status::CanceledByAdmin.to_string());
@@ -975,6 +983,104 @@ mod tests {
             stored_dispute.status,
             DisputeStatus::SellerRefunded.to_string()
         );
+    }
+
+    /// A sell range whose maker (the seller) and taker both have a bond locked.
+    /// No hash: releasing one needs no LND.
+    async fn disputed_range_with_bonds(
+        pool: &SqlitePool,
+        seller: PublicKey,
+        buyer: PublicKey,
+    ) -> (Order, Bond, Bond) {
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        order.amount = 0;
+        order.fiat_amount = 40;
+        order.min_amount = Some(10);
+        order.max_amount = Some(100);
+        let order = order.create(pool).await.unwrap();
+        let mut bonds = Vec::new();
+        for (party, role) in [(seller, BondRole::Maker), (buyer, BondRole::Taker)] {
+            let mut bond = Bond::new_requested(order.id, party.to_string(), role, 1_000);
+            bond.state = BondState::Locked.to_string();
+            bond.preimage = Some("ab".repeat(32));
+            bonds.push(bond::db::create_bond(pool, bond).await.unwrap());
+        }
+        let taker = bonds.pop().unwrap();
+        (order, bonds.pop().unwrap(), taker)
+    }
+
+    fn ruling(order_id: uuid::Uuid, slash_seller: bool, slash_buyer: bool) -> Message {
+        Message::new_order(
+            Some(order_id),
+            Some(1),
+            None,
+            Action::AdminCancel,
+            Some(Payload::BondResolution(BondResolution {
+                slash_seller,
+                slash_buyer,
+            })),
+        )
+    }
+
+    async fn state_of(pool: &SqlitePool, bond: &Bond) -> String {
+        let bond = Bond::by_id(pool, bond.id).await.unwrap().unwrap();
+        bond.state
+    }
+
+    /// The ruling is stored nowhere but in the solver's message, and a closed
+    /// order takes no second one. So when its slash cannot be written, the
+    /// order stays in dispute with every bond locked, and the solver repeats it.
+    #[tokio::test]
+    async fn a_slash_that_cannot_be_recorded_leaves_the_order_in_dispute() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let event = admin_event(admin.public_key());
+        let ruling = ruling(order.id, true, false);
+        sqlx::query(
+            "CREATE TRIGGER no_slice BEFORE INSERT ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slice failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_cancel_action(&ctx, ruling.clone(), &event, &admin, &mut ln).await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        for bond in [&maker, &taker] {
+            let state = state_of(ctx.pool(), bond).await;
+            assert_eq!(state, BondState::Locked.to_string());
+        }
+
+        sqlx::query("DROP TRIGGER no_slice")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        admin_cancel_action(&ctx, ruling, &event, &admin, &mut ln)
+            .await
+            .unwrap();
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        // LND is not reachable here, so the maker's bond waits for the sweep,
+        // with the slice recorded against it.
+        let maker = Bond::by_id(ctx.pool(), maker.id).await.unwrap().unwrap();
+        assert_eq!(maker.state, BondState::Locked.to_string());
+        assert_eq!(maker.slashed_share_sats, 400);
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::Released.to_string());
+        assert!(queued_actions_for(seller)
+            .await
+            .contains(&Action::BondSlashed));
     }
 
     // ── Operator cancel of a still-Pending order ─────────────────────────

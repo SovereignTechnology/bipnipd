@@ -292,6 +292,7 @@ async fn admin_settle_action_with_settle(
 #[cfg(test)]
 mod handler_tests {
     use super::*;
+    use crate::app::bond::{Bond, BondRole, BondState};
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::lightning::LndConnector;
     use sqlx::SqlitePool;
@@ -734,6 +735,133 @@ mod handler_tests {
                 "hold_settled_at must be written at settle time: {settled_at:?}"
             );
         }
+    }
+
+    /// A sell range whose maker (the seller) and taker both have a bond locked.
+    /// No hash: releasing one needs no LND.
+    async fn disputed_range_with_bonds(
+        pool: &SqlitePool,
+        seller: PublicKey,
+        buyer: PublicKey,
+    ) -> (Order, Bond, Bond) {
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        order.amount = 0;
+        order.fiat_amount = 40;
+        order.min_amount = Some(10);
+        order.max_amount = Some(100);
+        let order = order.create(pool).await.unwrap();
+        let mut bonds = Vec::new();
+        for (party, role) in [(seller, BondRole::Maker), (buyer, BondRole::Taker)] {
+            let mut bond = Bond::new_requested(order.id, party.to_string(), role, 1_000);
+            bond.state = BondState::Locked.to_string();
+            bond.preimage = Some("ab".repeat(32));
+            bonds.push(bond::db::create_bond(pool, bond).await.unwrap());
+        }
+        let taker = bonds.pop().unwrap();
+        (order, bonds.pop().unwrap(), taker)
+    }
+
+    fn ruling(order_id: uuid::Uuid, slash_seller: bool, slash_buyer: bool) -> Message {
+        Message::new_order(
+            Some(order_id),
+            Some(1),
+            None,
+            Action::AdminSettle,
+            Some(Payload::BondResolution(BondResolution {
+                slash_seller,
+                slash_buyer,
+            })),
+        )
+    }
+
+    async fn state_of(pool: &SqlitePool, bond: &Bond) -> String {
+        let bond = Bond::by_id(pool, bond.id).await.unwrap().unwrap();
+        bond.state
+    }
+
+    /// The same rule as in `admin_cancel`: a slash that cannot be written keeps
+    /// the order in dispute, so the solver can repeat the ruling.
+    #[tokio::test]
+    async fn a_slash_that_cannot_be_recorded_leaves_the_order_in_dispute() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER no_slash BEFORE UPDATE OF slashed_reason ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slash failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        for bond in [&maker, &taker] {
+            let state = state_of(ctx.pool(), bond).await;
+            assert_eq!(state, BondState::Locked.to_string());
+        }
+    }
+
+    /// Closing the dispute waits for the relays, and a restart meanwhile would
+    /// lose a ruling that is not written yet. Here the close only works once
+    /// both slashes are.
+    #[tokio::test]
+    async fn the_ruling_is_recorded_before_the_dispute_is_closed() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER close_needs_the_ruling BEFORE UPDATE ON disputes \
+             WHEN (SELECT COUNT(*) FROM bonds WHERE slashed_reason IS NOT NULL) < 2 \
+             BEGIN SELECT RAISE(ABORT, 'the ruling is not recorded yet'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, true, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let dispute = crate::db::find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::Settled.to_string());
+        // LND is not reachable here: the retry job and the sweep do the rest.
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::PendingSettle.to_string());
+        let maker = Bond::by_id(ctx.pool(), maker.id).await.unwrap().unwrap();
+        assert_eq!(maker.state, BondState::Locked.to_string());
+        assert_eq!(maker.slashed_share_sats, 400);
     }
 }
 

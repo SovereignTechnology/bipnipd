@@ -3402,6 +3402,37 @@ mod tests {
         assert_eq!(total, 1000, "cumulative slash clamped to the bond amount");
     }
 
+    /// Two slices can be in dispute at once, so the caller's copy of the maker
+    /// bond may be older than the other slice's slash.
+    #[tokio::test]
+    async fn record_maker_slice_slash_counts_a_slash_newer_than_the_callers_bond() {
+        let pool = setup_pool().await;
+        let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 80, 10, 100);
+        insert_range_order_row(&pool, &root).await;
+        let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        let slice2 = range_slice(Kind::Sell, maker_pk(), taker_pk(), 80, 10, 100);
+        insert_range_order_row(&pool, &slice2).await;
+
+        for slice in [&root, &slice2] {
+            record_maker_slice_slash(
+                &pool,
+                slice,
+                &root,
+                &parent,
+                BondSlashReason::LostDispute,
+                0.0,
+            )
+            .await
+            .unwrap();
+        }
+
+        let children = find_child_slashes_for_parent(&pool, parent.id)
+            .await
+            .unwrap();
+        let total: i64 = children.iter().map(|c| c.amount_sats).sum();
+        assert_eq!(total, 1000, "never more than the bond");
+    }
+
     #[tokio::test]
     async fn range_close_no_slashes_releases_maker_bond() {
         let pool = setup_pool().await;
@@ -3676,77 +3707,74 @@ mod tests {
         assert_eq!(children[0].child_order_id, Some(root.id));
     }
 
-    /// Settling the taker's bond asks LND, which can take a while, and the
-    /// order is already terminal: the reconcile sweep releases a range
-    /// maker bond with no recorded slash. So the slice slash comes first.
+    /// Settling a bond asks LND, which can take a while or never answer, and
+    /// nobody can repeat the ruling by then. So all of it is recorded first.
     #[tokio::test]
-    async fn apply_records_the_range_slice_before_settling_the_taker_bond() {
-        struct SettleSeesSlices {
+    async fn apply_records_the_whole_ruling_before_the_first_settle() {
+        struct SettleSeesRecorded {
             pool: Pool<Sqlite>,
-            slices_at_settle: Vec<i64>,
+            recorded_at_settle: Vec<i64>,
         }
-        impl SettleLightning for SettleSeesSlices {
+        impl SettleLightning for SettleSeesRecorded {
             fn settle_hold_invoice<'a>(
                 &'a mut self,
                 _preimage: &'a str,
             ) -> Pin<Box<dyn Future<Output = Result<(), MostroError>> + Send + 'a>> {
                 Box::pin(async move {
-                    let slices = sqlx::query_scalar::<_, i64>(
-                        "SELECT COUNT(*) FROM bonds WHERE child_order_id IS NOT NULL",
+                    let recorded = sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM bonds WHERE slashed_reason IS NOT NULL",
                     )
                     .fetch_one(&self.pool)
                     .await
                     .unwrap();
-                    self.slices_at_settle.push(slices);
+                    self.recorded_at_settle.push(recorded);
                     Ok(())
                 })
             }
         }
 
-        // The maker is the buyer here, the side a ruling lists last.
-        let pool = setup_pool().await;
-        let root = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
-        insert_range_order_row(&pool, &root).await;
-        insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
-        let mut taker = Bond::new_requested(root.id, taker_pk().to_string(), BondRole::Taker, 1000);
-        taker.state = BondState::Locked.to_string();
-        taker.preimage = Some(stub_preimage());
-        taker.create(&pool).await.unwrap();
+        // The maker is the buyer here, the side a ruling lists last. A range
+        // maker's slice is not settled, so only the taker's bond asks LND.
+        let range = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
+        let fixed = fixture_order(Kind::Buy, taker_pk(), maker_pk());
+        for (order, recorded_at_settle) in [(range, vec![2]), (fixed, vec![2, 2])] {
+            let pool = setup_pool().await;
+            insert_range_order_row(&pool, &order).await;
+            insert_parent_maker_bond(&pool, order.id, maker_pk(), 1000).await;
+            insert_bond(&pool, order.id, taker_pk(), BondState::Locked).await;
 
-        let mut ln = SettleSeesSlices {
-            pool: pool.clone(),
-            slices_at_settle: Vec::new(),
-        };
-        let slashed = apply_bond_resolution(
-            &pool,
-            &mut ln,
-            &root,
-            &BondResolution {
-                slash_seller: true,
-                slash_buyer: true,
-            },
-            BondSlashReason::LostDispute,
-        )
-        .await
-        .unwrap();
+            let mut ln = SettleSeesRecorded {
+                pool: pool.clone(),
+                recorded_at_settle: Vec::new(),
+            };
+            let slashed = apply_bond_resolution(
+                &pool,
+                &mut ln,
+                &order,
+                &BondResolution {
+                    slash_seller: true,
+                    slash_buyer: true,
+                },
+                BondSlashReason::LostDispute,
+            )
+            .await
+            .unwrap();
 
-        assert_eq!(slashed.len(), 2, "both sides slashed");
-        assert_eq!(ln.slices_at_settle, vec![1]);
+            assert_eq!(slashed.len(), 2, "both sides slashed");
+            assert_eq!(ln.recorded_at_settle, recorded_at_settle);
+        }
     }
 
-    /// The dispute is closed, so nobody can repeat the ruling: a side that
-    /// cannot be recorded must not cost the other side its slash.
+    /// The slashes of a ruling stand or fall together: when one of them cannot
+    /// be recorded, no bond has changed, and the same ruling can be repeated.
     #[tokio::test]
-    async fn one_side_that_cannot_be_recorded_does_not_cost_the_other_slash() {
-        // The maker is the buyer here, so its slice comes first.
+    async fn a_ruling_that_cannot_be_recorded_changes_no_bond() {
         let pool = setup_pool().await;
         let root = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
         insert_range_order_row(&pool, &root).await;
         let maker = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
-        let mut taker = Bond::new_requested(root.id, taker_pk().to_string(), BondRole::Taker, 1000);
-        taker.state = BondState::Locked.to_string();
-        taker.preimage = Some(stub_preimage());
-        let taker = taker.create(&pool).await.unwrap();
+        let taker = insert_bond(&pool, root.id, taker_pk(), BondState::Locked).await;
+        // The last write of the ruling fails.
         sqlx::query(
             "CREATE TRIGGER running_total_fails BEFORE UPDATE OF slashed_share_sats ON bonds \
              BEGIN SELECT RAISE(ABORT, 'injected running total failure'); END",
@@ -3760,19 +3788,31 @@ mod tests {
             slash_buyer: true,
         };
         let mut ln = StubSettle::new();
+        apply_bond_resolution(&pool, &mut ln, &root, &both, BondSlashReason::LostDispute)
+            .await
+            .unwrap_err();
+
+        for bond in [&maker, &taker] {
+            let state = read_bond_state(&pool, bond.id).await;
+            assert_eq!(state, BondState::Locked.to_string());
+        }
+        assert!(find_child_slashes_for_parent(&pool, maker.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(ln.calls().is_empty(), "nothing is settled either");
+
+        sqlx::query("DROP TRIGGER running_total_fails")
+            .execute(&pool)
+            .await
+            .unwrap();
         let slashed =
             apply_bond_resolution(&pool, &mut ln, &root, &both, BondSlashReason::LostDispute)
                 .await
                 .unwrap();
-
-        // The taker is told, and its bond is on its way to the winner.
-        let slashed: Vec<Uuid> = slashed.iter().map(|bond| bond.id).collect();
-        assert_eq!(slashed, vec![taker.id]);
-        let taker = find_bond_by_id(&pool, taker.id).await.unwrap().unwrap();
-        assert_eq!(taker.state, BondState::PendingPayout.to_string());
-        // The maker's bond is still there for its slice.
+        assert_eq!(slashed.len(), 2, "the repeated ruling slashes both sides");
         let maker = find_bond_by_id(&pool, maker.id).await.unwrap().unwrap();
-        assert_eq!(maker.state, BondState::Locked.to_string());
+        assert_eq!(maker.slashed_share_sats, 400);
     }
 
     /// A slice slashed after the close looked for slashes: the release is
@@ -5202,6 +5242,50 @@ mod tests {
         );
     }
 
+    /// LND cancels an accepted hold invoice by itself shortly before its CLTV
+    /// expiry. A close that comes later can never settle it, so the bond ends
+    /// instead of being tried again on every sweep.
+    #[tokio::test]
+    async fn range_close_releases_a_parent_whose_htlc_is_gone() {
+        for (invoice, expected) in [
+            (Ok(Some(InvoiceState::Canceled)), BondState::Released),
+            (Ok(None), BondState::Released),
+            (Ok(Some(InvoiceState::Accepted)), BondState::Locked),
+            (Err("code=Unavailable"), BondState::Locked),
+        ] {
+            let pool = setup_pool().await;
+            let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
+            insert_range_order_row(&pool, &root).await;
+            let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+            sqlx::query("UPDATE bonds SET hash = ? WHERE id = ?")
+                .bind("ab".repeat(32))
+                .bind(parent.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            record_maker_slice_slash(
+                &pool,
+                &root,
+                &root,
+                &parent,
+                BondSlashReason::LostDispute,
+                0.5,
+            )
+            .await
+            .unwrap();
+
+            let mut ln = StubSettle::new();
+            ln.fail_next_with("code=Unknown message=invoice already canceled");
+            ln.invoice_state_is(invoice);
+            resolve_range_maker_bond_at_close(&pool, &mut ln, &root)
+                .await
+                .unwrap();
+
+            let state = read_bond_state(&pool, parent.id).await;
+            assert_eq!(state, expected.to_string(), "invoice {invoice:?}");
+        }
+    }
+
     /// `SettleLightning` mock whose `settle_hold_invoice` has a side effect:
     /// it flips the target bond straight to `Slashed` via a direct DB write,
     /// simulating a *concurrent* close winning the `Locked -> Slashed` CAS
@@ -5227,6 +5311,16 @@ mod tests {
                     .unwrap();
                 Ok(())
             })
+        }
+    }
+
+    impl BondInvoiceLookup for RaceWinningSettle {
+        fn lookup_invoice_state<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<InvoiceState>, MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Some(InvoiceState::Settled)) })
         }
     }
 
