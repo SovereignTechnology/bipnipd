@@ -20,6 +20,12 @@ updates:
       cargo-minor:
         patterns: ['*']
         update-types: ['minor']
+    ignore:
+      # Key and event types must be the ones bipnip-core uses, so these two move together with its pin.
+      - dependency-name: 'nostr'
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'nostr-sdk'
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
     cooldown:
       default-days: 7
       semver-major-days: 14
@@ -35,5 +41,6 @@ updates:
     groups:
       actions:
         patterns: ['*']
+        update-types: ['minor', 'patch']
     cooldown:
       default-days: 7
