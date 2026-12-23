@@ -1,6 +1,6 @@
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
-use crate::app::dispute::{close_dispute_after_resolution, record_dispute_outcome};
+use crate::app::dispute::{close_dispute_after_resolution, close_dispute_with_ruling};
 use crate::db::{
     ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
@@ -180,10 +180,10 @@ async fn admin_settle_action_with_settle(
     // the buyer anyway.
     //
     // The solver's ruling is stored nowhere else, and the new status refuses a
-    // second one. So its slashes and the end of the dispute are written with the
-    // status, all or nothing: after an error here the order is still in dispute,
-    // and the same ruling can be sent again.
-    // Drop-when: 2027-03-01 (review: does upstream write them together by then?)
+    // second one. So its slashes are written with the status, all or nothing:
+    // after an error here the order is still in dispute, and the same ruling
+    // can be sent again.
+    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
     let mut tx = crate::db::begin_write(pool)
         .await
         .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
@@ -214,9 +214,7 @@ async fn admin_settle_action_with_settle(
         .record(&order_updated, &mut tx)
         .await
         .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
-    record_dispute_outcome(&mut tx, order_updated.id, DisputeStatus::Settled)
-        .await
-        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
+    close_dispute_with_ruling(&mut tx, order_updated.id, DisputeStatus::Settled).await;
     tx.commit()
         .await
         .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
@@ -832,10 +830,10 @@ mod handler_tests {
         }
     }
 
-    /// The same rule as in `admin_cancel`: the dispute closes with the order or
-    /// not at all.
+    /// The same rule as in `admin_cancel`: the dispute closes in the write that
+    /// records the ruling.
     #[tokio::test]
-    async fn a_dispute_that_cannot_be_closed_leaves_the_order_in_dispute() {
+    async fn the_dispute_closes_in_the_write_that_records_the_ruling() {
         let pool = setup_pool().await;
         let ctx = build_ctx(pool.clone());
         let mut ln = dead_lnd().await;
@@ -846,7 +844,7 @@ mod handler_tests {
         assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
         sqlx::query(
             "CREATE TRIGGER no_close BEFORE UPDATE ON disputes \
-             BEGIN SELECT RAISE(ABORT, 'injected dispute failure'); END",
+             BEGIN SELECT RAISE(ROLLBACK, 'injected dispute failure'); END",
         )
         .execute(ctx.pool())
         .await

@@ -2,7 +2,7 @@ use std::str::FromStr;
 
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
-use crate::app::dispute::{close_dispute_after_resolution, record_dispute_outcome};
+use crate::app::dispute::{close_dispute_after_resolution, close_dispute_with_ruling};
 use crate::db::{
     ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
@@ -237,11 +237,10 @@ pub async fn admin_cancel_action(
     }
 
     // The solver's ruling is stored nowhere else, and the new status refuses a
-    // second one. So its slashes and the end of the dispute are written with the
-    // status, all or nothing: after an error here the order is still in dispute,
-    // and the same ruling can be sent again (an escrow that is already gone is
-    // accepted above).
-    // Drop-when: 2027-03-01 (review: does upstream write them together by then?)
+    // second one. So its slashes are written with the status, all or nothing:
+    // after an error here the order is still in dispute, and the same ruling
+    // can be sent again (an escrow that is already gone is accepted above).
+    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
     let mut tx = crate::db::begin_write(pool)
         .await
         .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
@@ -272,9 +271,7 @@ pub async fn admin_cancel_action(
         .record(&order, &mut tx)
         .await
         .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
-    record_dispute_outcome(&mut tx, order.id, DisputeStatus::SellerRefunded)
-        .await
-        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
+    close_dispute_with_ruling(&mut tx, order.id, DisputeStatus::SellerRefunded).await;
     tx.commit()
         .await
         .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
@@ -1101,10 +1098,10 @@ mod tests {
         assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
     }
 
-    /// The dispute closes with the order or not at all: nothing would close it
-    /// later, and any solver could still take it.
+    /// The dispute closes in the write that records the ruling. A failure there
+    /// that undoes all of it, as a full disk does, leaves everything to repeat.
     #[tokio::test]
-    async fn a_dispute_that_cannot_be_closed_leaves_the_order_in_dispute() {
+    async fn the_dispute_closes_in_the_write_that_records_the_ruling() {
         let pool = setup_pool().await;
         let ctx = build_ctx(pool.clone());
         let mut ln = dead_lnd().await;
@@ -1115,26 +1112,35 @@ mod tests {
         assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
         sqlx::query(
             "CREATE TRIGGER no_close BEFORE UPDATE ON disputes \
-             BEGIN SELECT RAISE(ABORT, 'injected dispute failure'); END",
+             BEGIN SELECT RAISE(ROLLBACK, 'injected dispute failure'); END",
         )
         .execute(ctx.pool())
         .await
         .unwrap();
+        let event = admin_event(admin.public_key());
+        let ruling = ruling(order.id, false, true);
 
-        let result = admin_cancel_action(
-            &ctx,
-            ruling(order.id, false, true),
-            &admin_event(admin.public_key()),
-            &admin,
-            &mut ln,
-        )
-        .await;
+        let result = admin_cancel_action(&ctx, ruling.clone(), &event, &admin, &mut ln).await;
 
         assert!(result.is_err(), "the solver must not be told it is done");
         let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Dispute.to_string());
         let state = state_of(ctx.pool(), &taker).await;
         assert_eq!(state, BondState::Locked.to_string());
+
+        sqlx::query("DROP TRIGGER no_close")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        admin_cancel_action(&ctx, ruling, &event, &admin, &mut ln)
+            .await
+            .unwrap();
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
     }
 
     /// A bond preimage that does not open can never be settled, so its slash can

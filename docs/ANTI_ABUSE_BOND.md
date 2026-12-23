@@ -973,7 +973,8 @@ or a legacy admin client):
       of them stands: the order is still in `dispute`, every bond is still
       `Locked`, and the solver can send the same resolution again (a trade
       hold invoice that is already settled or gone is accepted then). The
-      dispute is closed in the same write, and nothing is published before it.
+      dispute is closed in the same write (if only that row fails, the
+      resolution stands and the log says so), and nothing is published before it.
       Over Nostr the solver gets no reply to a write that failed: the log names
       the order that waits for its resolution again. A release by the seller
       that was handed back earlier is withdrawn before the settle, so that the
@@ -1060,7 +1061,7 @@ sats are already in Mostro's wallet.
 - Non-admin sending `BondResolution` → rejected before processing.
 - A slash that cannot be recorded → the handler fails, the order is still
   in `dispute` and every bond still `Locked`; the repeated resolution
-  slashes. The same holds for a dispute row that cannot be closed.
+  slashes.
 - A bond preimage that does not open → the handler fails before the escrow is
   settled or cancelled.
 - Confirmed slash → `finish_bond_ruling` returns the slashed row(s) and

@@ -280,27 +280,34 @@ pub async fn dispute_action(
     Ok(())
 }
 
-/// Write how a solver's ruling ends the dispute, in the transaction that moves the
-/// order and records the ruling. A dispute that closed before could not be taken
-/// over should the ruling have to be repeated, and one left open afterwards would
-/// have nothing to close it. [`close_dispute_after_resolution`] publishes it after
-/// the commit.
+/// Close the dispute with the solver's ruling: the last write of the transaction
+/// that moves the order and records the ruling. Closed before, it could not be
+/// taken over should the ruling have to be repeated. Closed after the commit only,
+/// a stop in between would leave it open: nothing closes it later, and any solver
+/// could still take it.
+///
+/// The ruling and the buyer's payout do not hang on this row, so its failure is
+/// only logged. One that undoes the whole transaction makes the commit fail.
+/// [`close_dispute_after_resolution`] publishes the end of the dispute after the
+/// commit, and tries the row again if it is still open.
 // Drop-when: MostroP2P/mostro#1086 (upstream then closes a dispute left open)
-pub(crate) async fn record_dispute_outcome(
+pub(crate) async fn close_dispute_with_ruling(
     conn: &mut SqliteConnection,
     order_id: Uuid,
     outcome: DisputeStatus,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE disputes SET status = ? WHERE order_id = ?")
+) {
+    let closed = sqlx::query("UPDATE disputes SET status = ? WHERE order_id = ?")
         .bind(outcome.to_string())
         .bind(order_id)
         .execute(conn)
-        .await?;
-    Ok(())
+        .await;
+    if let Err(e) = closed {
+        tracing::error!(%order_id, "could not close the dispute with its ruling: {e}");
+    }
 }
 
 /// Closes a dispute once the order it belongs to has been resolved. The row of a
-/// dispute a solver decided is closed already ([`record_dispute_outcome`]); then
+/// dispute a solver decided is closed already ([`close_dispute_with_ruling`]); then
 /// this publishes it.
 ///
 /// This is a best-effort operation: if the dispute update or event publishing fails,
@@ -347,7 +354,7 @@ pub async fn close_dispute_after_resolution(
         // Clone solver_pubkey before update, as dispute.update() consumes the struct
         let solver_pubkey_opt = dispute.solver_pubkey.clone();
 
-        // A solver's ruling has written the row already (`record_dispute_outcome`).
+        // A solver's ruling has written the row already (`close_dispute_with_ruling`).
         let written = if dispute.status == new_status.to_string() {
             Ok(dispute)
         } else {
