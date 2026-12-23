@@ -32,7 +32,7 @@ pub use payout::{add_bond_invoice_action, run_bond_payout_cycle};
 pub use slash::{
     extract_bond_resolution, finish_bond_ruling, notify_bond_slashed, plan_bond_ruling,
     reconcile_stranded_range_maker_bonds, resolve_range_maker_bond_at_close,
-    resolve_range_maker_bond_at_close_or_warn, retry_pending_settles, slash_or_release_on_timeout,
-    validate_bond_resolution,
+    resolve_range_maker_bond_at_close_or_warn, retry_pending_settles, ruling_not_recorded,
+    slash_or_release_on_timeout, validate_bond_resolution,
 };
 pub use types::{BondRole, BondSlashReason, BondState};

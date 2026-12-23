@@ -25,10 +25,11 @@
 //! solver requested `slash_*=true` for a side with no `Locked` bond row,
 //! the validator returns `MostroCantDo(InvalidPayload)`; the handler
 //! propagates that and the trade resolution does not run — the solver
-//! resends a corrected payload. After the trade-side mutation succeeds,
-//! the handler works the ruling out ([`plan_bond_ruling`]), records its
-//! slashes in the transaction that moves the order ([`BondRuling::record`])
-//! and then does the LND work ([`finish_bond_ruling`]).
+//! resends a corrected payload. The handler works the ruling out right after
+//! that ([`plan_bond_ruling`]). Once the escrow is settled or cancelled, it
+//! records the slashes in the transaction that moves the order
+//! ([`BondRuling::record`]) and then does the bonds' LND work
+//! ([`finish_bond_ruling`]).
 //!
 //! ## Feature-gate behaviour
 //!
@@ -248,12 +249,13 @@ async fn resolve_slash_target(
 ///
 /// The solver's ruling is stored nowhere else, and the order's new status
 /// refuses a second one. So the handler writes the two together:
-/// [`plan_bond_ruling`] does the reads, [`BondRuling::record`] writes the
-/// slashes in the transaction that moves the order, and
-/// [`finish_bond_ruling`] does the LND work after the commit. When the write
-/// fails, the order is still in dispute and the solver can repeat the ruling.
-/// Once it is committed, a restart loses nothing: [`retry_pending_settles`]
-/// and the range sweep finish what is recorded.
+/// [`plan_bond_ruling`] does the reads before the escrow is touched,
+/// [`BondRuling::record`] writes the slashes in the transaction that moves the
+/// order, and [`finish_bond_ruling`] does the LND work after the commit. When
+/// the write fails, the order is still in dispute and the solver can repeat
+/// the ruling. Once it is committed, a restart loses no slash:
+/// [`retry_pending_settles`] and the range sweep finish what is recorded. A
+/// taker bond that was to be released then waits for its CLTV expiry.
 // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
 pub struct BondRuling {
     slashes: Vec<PlannedSlash>,
@@ -280,7 +282,9 @@ enum SlashKind {
 }
 
 /// Work out what `resolution` does to the bonds of `order`. Reads only; the
-/// writes come in [`BondRuling::record`].
+/// writes come in [`BondRuling::record`]. Call it before the escrow is touched:
+/// a bond preimage that does not open can never be settled, so that ruling must
+/// be refused while the solver can still give another.
 ///
 /// `reason` is `LostDispute`: the timeout slash has its own dispatch
 /// ([`slash_or_release_on_timeout`]).
@@ -319,7 +323,7 @@ pub async fn plan_bond_ruling(
             continue;
         }
         let Some(bond) = resolve_slash_target(pool, order, &active, side, is_range).await? else {
-            // Validation found it `Locked`, before the escrow was touched.
+            // Validation found it `Locked` a moment ago.
             error!(
                 order_id = %order.id,
                 ?side,
@@ -394,6 +398,17 @@ impl BondRuling {
         }
         Ok(recorded)
     }
+}
+
+/// The error of an admin handler whose escrow has moved but whose write of the
+/// new status and the ruling failed. Over Nostr nobody is told of it, so the log
+/// has to say which order waits for its ruling again.
+pub fn ruling_not_recorded(order_id: Uuid, e: impl std::fmt::Display) -> MostroError {
+    error!(
+        %order_id,
+        "the escrow has moved, but the solver's ruling could not be recorded: {e}; the order stays in dispute until the solver sends the ruling again"
+    );
+    MostroInternalErr(ServiceError::DbAccessError(e.to_string()))
 }
 
 /// A ruling whose slashes are written, for [`finish_bond_ruling`].
@@ -1106,8 +1121,8 @@ async fn insert_maker_slice_slash(
 
     // Price-invariant proportional share, clamped so the cumulative slashed
     // share can never exceed the locked bond (rounding guard). The share taken
-    // so far is read here, under the write lock: another slice may have been
-    // slashed since the caller read the bond.
+    // so far is read here, under the write lock, so that the clamp does not
+    // depend on how old the caller's copy of the bond is.
     let raw = (parent_bond.amount_sats as f64 * slice.fiat_amount as f64 / max_fiat as f64).round()
         as i64;
     let taken: Option<i64> =
@@ -1142,11 +1157,10 @@ async fn insert_maker_slice_slash(
 
     // Insert the child slash row **atomically** with two guards, so a slice is
     // slashed at most once under a given parent *and* only while that parent is
-    // still open. This must be a single statement, not a read-then-`create_bond`:
-    // admin settle/cancel has two independent entry points (the serial Nostr
-    // loop and the RPC service, each with its own LND client), and `admin_cancel`
-    // has no order-status CAS, so two concurrent duplicate cancels could
-    // otherwise both pass a separate existence check and both allocate against
+    // still open. A single statement, not a read-then-`create_bond`, so that both
+    // hold on a plain connection too: the timeout slash runs outside a
+    // transaction, next to the admin handlers (the serial Nostr loop and the RPC
+    // service) and the range close, and two of them must never allocate against
     // the same (single) HTLC.
     //
     // The guards:
@@ -1910,7 +1924,7 @@ pub async fn retry_pending_settles(pool: &Pool<Sqlite>) {
 /// bond exists on this order for that pubkey, the bond already moved
 /// out of `Locked` (e.g. into `Released` or `PendingPayout`), or the
 /// side's pubkey is unset on the order. Validation treats `None` as
-/// "InvalidPayload"; `apply` treats it as a benign skip.
+/// "InvalidPayload"; [`plan_bond_ruling`] logs it as an error and goes on.
 fn resolve_locked_bond<'a>(order: &Order, bonds: &'a [Bond], side: Side) -> Option<&'a Bond> {
     let target_pubkey = match side {
         Side::Seller => order.seller_pubkey.as_deref()?,

@@ -286,16 +286,17 @@ pub async fn dispute_action(
 /// errors are logged but not propagated, since the primary order operation has already
 /// succeeded. That is also why the callers past an irreversible Lightning effect can
 /// use it — an early return there would strand the order's bonds and its payout.
-/// The solver is notified via DM after a user resolution. Admin settlement
-/// notifications are sent by the admin handler, not duplicated here.
+/// The solver is notified via DM after a user resolution. The notifications of
+/// an admin settle or cancel are sent by its handler, not duplicated here.
 ///
 /// # Arguments
 /// * `ctx` - Application context containing the database pool and Nostr client
 /// * `order` - The order associated with the dispute
 /// * `new_status` - The outcome being recorded: `Released` when the seller
 ///   releases, `CooperativelyCanceled` after a cooperative cancel, `Settled` when a
-///   solver admin-settles. The status is what distinguishes a resolution the
-///   users reached themselves from one a solver decided.
+///   solver admin-settles, `SellerRefunded` when one admin-cancels. The status is
+///   what distinguishes a resolution the users reached themselves from one a
+///   solver decided.
 /// * `my_keys` - Mostro's keys for signing the dispute event
 /// * `context` - Description of the resolution context for logging (e.g., "cooperative cancel")
 pub async fn close_dispute_after_resolution(
@@ -387,11 +388,11 @@ pub async fn close_dispute_after_resolution(
             // --- NOTIFY SOLVER ---
             let solver_action = match new_status {
                 DisputeStatus::CooperativelyCanceled => Some(Action::CooperativeCancelAccepted),
-                DisputeStatus::SellerRefunded => Some(Action::CooperativeCancelAccepted),
                 DisputeStatus::Released => Some(Action::Released),
-                DisputeStatus::Settled | DisputeStatus::Initiated | DisputeStatus::InProgress => {
-                    None
-                }
+                DisputeStatus::Settled
+                | DisputeStatus::SellerRefunded
+                | DisputeStatus::Initiated
+                | DisputeStatus::InProgress => None,
             };
 
             if let (Some(action), Some(pk_str)) = (solver_action, solver_pubkey_opt.as_ref()) {

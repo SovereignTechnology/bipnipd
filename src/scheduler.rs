@@ -462,9 +462,8 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                             // The release may have died before it released the
                             // taker bonds; do what it would have (only bonds still
                             // active are touched, so a second pass is a no-op).
-                            // Not for a disputed order: a solver's settle may have
-                            // died before it applied its bond directive, and a
-                            // refund here would take a slash it ordered away.
+                            // Not for a disputed order, see
+                            // `redrive_may_release_taker_bonds`.
                             if redrive_may_release_taker_bonds(ctx.pool(), order.id).await {
                                 crate::app::bond::release_taker_bonds_for_order_or_warn(
                                     ctx.pool(),
@@ -494,8 +493,10 @@ async fn job_retry_failed_payments(ctx: AppContext) {
 
 /// Whether the stranded-payout re-drive may release an order's taker bonds.
 /// Only for an order that never had a dispute: a disputed order's bonds are
-/// the solver's to resolve, and an AdminSettle that died between its settle
-/// and its bond directive would otherwise see a slash it ordered refunded.
+/// the solver's to resolve. An AdminSettle now writes its slashes together with
+/// the status, so a bond still `Locked` here was not slashed by one; but an
+/// order settled by an older version, or by a handed-back release that LND
+/// settled after all, may have a ruling that was never recorded.
 /// Those bonds stay `Locked` (LND's CLTV expiry is the backstop), as before
 /// the re-drive released anything. A lookup that fails releases nothing.
 async fn redrive_may_release_taker_bonds(pool: &sqlx::SqlitePool, order_id: uuid::Uuid) -> bool {

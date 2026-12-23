@@ -44,7 +44,7 @@
 //! ## Recipient resolution
 //!
 //! The non-slashed counterparty is fixed at slash time in
-//! `bonds.payout_recipient` (by `slash_one` and the range slice-slash
+//! `bonds.payout_recipient` (by `record_slash` and the range slice-slash
 //! insert) while the order still names both sides, and the scheduler
 //! reads that column first. A waiting-state timeout clears the slashed
 //! taker's pubkeys from the order right after the slash, so a resolver

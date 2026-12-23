@@ -956,10 +956,12 @@ or a legacy admin client):
    with `apply_to=take` cannot succeed because the seller is the maker
    and has no bond) so the operator can decide whether to widen
    `apply_to`.
-4. On a valid payload: settle or cancel the trade's hold invoice first,
-   then:
+4. On a valid payload: work out which bond each flag slashes and open its
+   preimage (`plan_bond_ruling`). If that fails, nothing has moved and the
+   solver can send another resolution. Then settle or cancel the trade's hold
+   invoice, and after that:
    1. **Record every slash together with the order's new status**, in one
-      database transaction (`plan_bond_ruling`, `BondRuling::record`): for
+      database transaction (`BondRuling::record`): for
       each bond marked for slash a CAS `Locked → PendingSettle` with
       `slashed_reason = LostDispute`, the payout recipient, and the split
       per §8.1 (compute `node_share_sats` from the current
@@ -970,7 +972,12 @@ or a legacy admin client):
       were not written with the status. If one of these writes fails, none
       of them stands: the order is still in `dispute`, every bond is still
       `Locked`, and the solver can send the same resolution again (a trade
-      hold invoice that is already settled or gone is accepted then). A
+      hold invoice that is already settled or gone is accepted then). The
+      dispute is closed only after this write. Over Nostr the solver gets no
+      reply to a write that failed: the log names the order that waits for its
+      resolution again. One exception: if the seller's release of the order was
+      handed back earlier, the scheduler finds the settled escrow and takes
+      that release forward, and the resolution is lost. A
       row that already left `Locked` is not touched and nothing is settled
       for it; this is logged as an error.
    2. **Settle the bond hold invoice** (`finish_bond_ruling`) via
@@ -1053,7 +1060,9 @@ sats are already in Mostro's wallet.
 - Non-admin sending `BondResolution` → rejected before processing.
 - A slash that cannot be recorded → the handler fails, the order is still
   in `dispute` and every bond still `Locked`; the repeated resolution
-  slashes. Settle records the slashes before it closes the dispute.
+  slashes. Both handlers record the slashes before they close the dispute.
+- A bond preimage that does not open → the handler fails before the escrow is
+  settled or cancelled.
 - Confirmed slash → `finish_bond_ruling` returns the slashed row(s) and
   the handler sends `Action::BondSlashed` to each slashed party (#768);
   `null` payload / no slash → no row, no notice.
@@ -1261,8 +1270,8 @@ must land hand-in-hand with the client adoption. See §14.3.
   neither the bonded user (`bond.pubkey`) nor a co-slashed party.
   **The recipient is fixed at slash time (MOSTRO-006).** Every slash
   writes the winner's pubkey to `bonds.payout_recipient` while the
-  order still names both sides — `slash_one` in its
-  `Locked → PendingPayout` CAS, `record_maker_slice_slash` in the child
+  order still names both sides — `record_slash` in its
+  `Locked → PendingSettle` CAS, `insert_maker_slice_slash` in the child
   insert — and the scheduler uses that column when it is set. The
   reason: a waiting-state timeout runs `edit_pubkeys_order` right after
   the slash, clearing the responsible taker's pubkeys from the order

@@ -2,14 +2,12 @@ use std::str::FromStr;
 
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
+use crate::app::dispute::close_dispute_after_resolution;
 use crate::db::{
-    ensure_dispute_finalize_permission, find_dispute_by_order_id, is_assigned_solver,
-    is_dispute_taken_by_admin,
+    ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
 use crate::lightning::LndConnector;
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
 use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
-use mostro_core::db::Crud;
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use tracing::{error, info, warn};
@@ -53,9 +51,11 @@ use tracing::{error, info, warn};
 /// - Database update fails
 /// - Nostr publish fails
 ///
-/// Failures *after* the refund are logged and swallowed rather than
-/// returned (DM fan-out, bond resolution), so the handler always runs to
-/// the end once the escrow has moved. Making that tail atomic is #810.
+/// After the refund, only a failure to write the new status with the ruling
+/// is returned: the order is still in dispute then, and the solver can send
+/// the same ruling again. Everything that follows this write is logged and
+/// swallowed (dispute close, DM fan-out, bond settles and releases, range
+/// close), so the handler runs to the end.
 pub async fn admin_cancel_action(
     ctx: &AppContext,
     msg: Message,
@@ -173,19 +173,25 @@ pub async fn admin_cancel_action(
     // resends a corrected directive. See `docs/ANTI_ABUSE_BOND.md` §7.3.
     let bond_resolution = bond::extract_bond_resolution(&msg);
     bond::validate_bond_resolution(pool, &order, &bond_resolution).await?;
+    // The ruling is worked out here for the same reason: a read that fails, or
+    // a bond preimage that does not open, must stop it while nothing has moved.
+    let ruling =
+        bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
+            .await?;
 
-    // Resolve the dispute initiator *before* the escrow is touched (#805).
-    // This match rejects orders whose initiator flags are unset or ambiguous,
-    // and `cancel_hold_invoice` below is irreversible: running it first meant
+    // Refuse ambiguous initiator flags *before* the escrow is touched (#805).
+    // `cancel_hold_invoice` below is irreversible: running it first meant
     // a rejected request could still refund the seller while leaving the order
     // in `Dispute`, so the LN side and the DB disagreed with no way back.
     // This initiator check now precedes the refund, as does the counterparty
     // resolution below. What remains after the refund either can't reject the
-    // call (the DM fan-out is best effort) or is a DB/event write whose
-    // atomicity is tracked separately in #810.
-    let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
-        (true, false) => "seller",
-        (false, true) => "buyer",
+    // call or is a DB/event write after which the ruling can be repeated.
+    //
+    // Only the refusal happens here, as in `admin_settle`:
+    // `close_dispute_after_resolution` derives the initiator for its event tag
+    // from the same two flags.
+    match (order.seller_dispute, order.buyer_dispute) {
+        (true, false) | (false, true) => {}
         (seller_dispute, buyer_dispute) => {
             // A bare `DisputeEventError` doesn't tell the operator why the
             // cancel bounces. The pair is only reachable through a corrupted
@@ -199,7 +205,7 @@ pub async fn admin_cancel_action(
             );
             return Err(MostroInternalErr(ServiceError::DisputeEventError));
         }
-    };
+    }
 
     // Same reasoning as the initiator check above: resolving the
     // counterparties is pure validation over the `order` snapshot, so it
@@ -230,37 +236,6 @@ pub async fn admin_cancel_action(
         }
     }
 
-    // we check if there is a dispute
-    let dispute = find_dispute_by_order_id(pool, order.id).await;
-
-    if let Ok(mut d) = dispute {
-        let dispute_id = d.id;
-        let opened_at = d.created_at;
-        // we update the dispute
-        d.status = DisputeStatus::SellerRefunded.to_string();
-        d.update(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-        // We create a tag to show status of the dispute
-        let tags = create_dispute_event_tags(
-            DisputeStatus::SellerRefunded.to_string(),
-            dispute_initiator,
-            opened_at,
-            ctx.settings().mostro.name.as_deref(),
-        );
-        // nip33 kind with dispute id as identifier (kind 38386 for disputes)
-        let event = new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
-            .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
-
-        // Publish dispute event with update
-        info!("Dispute event to be published: {event:#?}");
-
-        let client = ctx.nostr_client();
-        if let Err(e) = client.send_event(&event).await {
-            error!("Failed to send dispute status event: {}", e);
-        }
-    }
-
     // We publish a new replaceable kind nostr event with the status updated
     // and update on local database the status and new event id.
     let order_updated = update_order_event(my_keys, Status::CanceledByAdmin, &order)
@@ -271,12 +246,9 @@ pub async fn admin_cancel_action(
     // after an error here the order is still in dispute, and the same ruling
     // can be sent again (an escrow that is already gone is accepted above).
     // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
-    let ruling =
-        bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
-            .await?;
     let mut tx = crate::db::begin_write(pool)
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
     // Drop-when: MostroP2P/mostro#810 (upstream makes this write conditional)
     // Compare-and-swap the row against the status we read it in, not a
     // full-row write: a concurrent release/settle may have already moved
@@ -290,7 +262,7 @@ pub async fn admin_cancel_action(
         .bind(Status::Dispute.to_string())
         .execute(&mut *tx)
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
     if cas.rows_affected() == 0 {
         let _ = tx.rollback().await;
         warn!(
@@ -302,10 +274,25 @@ pub async fn admin_cancel_action(
         // rather than report success for a cancel that never committed.
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
-    let ruling = ruling.record(&order, &mut tx).await?;
+    let ruling = ruling
+        .record(&order, &mut tx)
+        .await
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
     tx.commit()
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
+
+    // Close the dispute row and publish its resolution, best effort. Only now:
+    // a closed dispute cannot be taken over, so while the ruling may still have
+    // to be repeated, the dispute stays open.
+    close_dispute_after_resolution(
+        ctx,
+        &order_updated,
+        DisputeStatus::SellerRefunded,
+        my_keys,
+        "admin cancel",
+    )
+    .await;
 
     // We create a Message for cancel
     let message = Message::new_order(

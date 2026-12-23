@@ -109,6 +109,11 @@ async fn admin_settle_action_with_settle(
     // active bonds, slash none). See `docs/ANTI_ABUSE_BOND.md` §7.3.
     let bond_resolution = bond::extract_bond_resolution(&msg);
     bond::validate_bond_resolution(pool, &order, &bond_resolution).await?;
+    // The ruling is worked out here for the same reason: a read that fails, or
+    // a bond preimage that does not open, must stop it while nothing has moved.
+    let ruling =
+        bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
+            .await?;
 
     // Refuse ambiguous initiator flags *before* the settle (#805, same class
     // as the fix applied to `admin_cancel`). `settle_seller_hold_invoice` is
@@ -139,20 +144,21 @@ async fn admin_settle_action_with_settle(
     // actually happen here — LND unreachable, invoice in the wrong state —
     // nothing has moved and the order stays `Dispute` for a retry. Not a
     // guarantee: an RPC timeout on a settle LND did apply returns `Err` with the
-    // escrow already gone, and the retry then meets "invoice already settled",
-    // which this path does not tolerate. Tracked in #809.
+    // escrow already gone. The retry goes on then, because
+    // `settle_seller_hold_invoice` accepts an escrow that is already settled.
     settle(event, ln_client, &order)
         .await
         .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
 
     // ---- Past this point the escrow has moved. ----
     //
-    // The `Dispute` guard above rejects a retry, so an early return here has no
-    // path back: it strands every `Locked` bond on the order and skips the
-    // buyer's payout. Every step from the dispute close onwards therefore logs
-    // its failure and carries on. Two exits remain before the dispute close, the
-    // event update and the write of the status with the ruling, and each says
-    // why it stays.
+    // Until the new status is written the order is still in dispute, and the
+    // same ruling can be sent again. Two exits remain up to there, the event
+    // update and that write, and each says why it stays. Afterwards the `Dispute`
+    // guard above rejects a retry, so an early return has no path back: it
+    // strands every `Locked` bond on the order and skips the buyer's payout.
+    // Every step from the dispute close onwards therefore logs its failure and
+    // carries on.
 
     // `?` survives here only because this cannot fail for `SettledHoldInvoice`:
     // `create_status_tags` has no arm for it, so `order_to_tags` returns `None`
@@ -165,24 +171,19 @@ async fn admin_settle_action_with_settle(
     // Persist the status change to DB before calling do_payment (same reason as
     // release_action). `?` stays: without this write `claim_order_payout` cannot
     // claim (it requires `settled-hold-invoice`), so carrying on would not pay
-    // the buyer anyway, and the solver is better told.
+    // the buyer anyway.
     //
     // The solver's ruling is stored nowhere else, and the new status refuses a
     // second one. So its slashes are written with the status, all or nothing:
     // after an error here the order is still in dispute, and the same ruling
-    // can be sent again (`settle_seller_hold_invoice` accepts an escrow that is
-    // already settled).
+    // can be sent again.
+    // One exception: when the seller's release of this order was handed back
+    // (`crate::db::hand_back_release_claim`), the scheduler sees the settled
+    // escrow, takes that release forward, and the ruling is lost.
     // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
-    let ruling = bond::plan_bond_ruling(
-        pool,
-        &order_updated,
-        &bond_resolution,
-        BondSlashReason::LostDispute,
-    )
-    .await?;
     let mut tx = crate::db::begin_write(pool)
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
     let result = sqlx::query(
         "UPDATE orders SET status = ?, event_id = ?, hold_settled_at = ? \
              WHERE id = ? AND status = ?",
@@ -194,7 +195,7 @@ async fn admin_settle_action_with_settle(
     .bind(Status::Dispute.to_string())
     .execute(&mut *tx)
     .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
 
     // A miss means another path owns the transition and completes the payout —
     // but not the solver's `BondResolution`: `release_action` releases the taker
@@ -206,10 +207,13 @@ async fn admin_settle_action_with_settle(
         );
         return Ok(());
     }
-    let ruling = ruling.record(&order_updated, &mut tx).await?;
+    let ruling = ruling
+        .record(&order_updated, &mut tx)
+        .await
+        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
     tx.commit()
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order_updated.id, e))?;
 
     // Close the dispute row and publish its resolution. Best effort by
     // construction: the helper logs each failure instead of returning, which is
