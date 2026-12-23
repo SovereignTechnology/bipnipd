@@ -2029,8 +2029,10 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
 - **A share whose parent HTLC is gone is lost.** LND cancels an accepted
   hold invoice by itself shortly before its CLTV expiry. The parent then
   goes to `Released`, the maker has the whole bond back, and the payout job
-  moves the child rows to `Released` with the slash metadata cleared and
-  logs an error. Nothing is paid out of the node's own funds.
+  moves child rows without a `payout_payment_hash` to `Released`, clears
+  their slash metadata, and logs an error. A child with a payment hash stays
+  `PendingPayout` for the operator because the payment may have gone out.
+  The job does not initiate a payout from the node's own funds in this case.
 - **Slash share is computed in fiat, not sats.** The literal §11.2 formula
   divides sats by sats, but the slice sats and the bond-notional sats are
   quoted at *different* prices (take time vs publication time), so that
