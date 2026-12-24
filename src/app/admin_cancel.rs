@@ -1143,13 +1143,14 @@ mod tests {
         assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
     }
 
-    /// A bond preimage that does not open can never be settled, so its slash can
+    /// A bond without a preimage that opens can never be settled, so its slash can
     /// never be recorded. The ruling is refused while the escrow is still held:
     /// LND is not reachable here, so a refund would be the error that comes back.
     #[tokio::test]
     async fn a_bond_that_does_not_open_stops_the_ruling_before_the_refund() {
+        let unusable = [Some("sealed1:by another key"), None];
         // The bond of a range maker is settled later, but with the same preimage.
-        for slash_maker in [false, true] {
+        for (preimage, slash_maker) in unusable.into_iter().flat_map(|p| [(p, false), (p, true)]) {
             let pool = setup_pool().await;
             let ctx = build_ctx(pool.clone());
             let mut ln = dead_lnd().await;
@@ -1164,7 +1165,8 @@ mod tests {
                 .execute(ctx.pool())
                 .await
                 .unwrap();
-            sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
+            sqlx::query("UPDATE bonds SET preimage = ? WHERE id = ?")
+                .bind(preimage)
                 .bind(if slash_maker { maker.id } else { taker.id })
                 .execute(ctx.pool())
                 .await
@@ -1184,7 +1186,7 @@ mod tests {
                     result,
                     Err(MostroInternalErr(ServiceError::UnexpectedError(_)))
                 ),
-                "slash the maker: {slash_maker}, expected the bond to stop the ruling before the LND cancel, got {result:?}"
+                "slash the maker: {slash_maker}, preimage {preimage:?}, expected the bond to stop the ruling before the LND cancel, got {result:?}"
             );
         }
     }

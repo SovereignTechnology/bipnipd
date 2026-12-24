@@ -1077,12 +1077,13 @@ mod handler_tests {
         assert_eq!(stored.status, Status::Dispute.to_string());
     }
 
-    /// The same rule as in `admin_cancel`: a bond preimage that does not open
-    /// stops the ruling while the escrow is still held.
+    /// The same rule as in `admin_cancel`: a bond preimage that does not open,
+    /// or is missing, stops the ruling while the escrow is still held.
     #[tokio::test]
     async fn a_bond_that_does_not_open_stops_the_ruling_before_the_settle() {
+        let unusable = [Some("sealed1:by another key"), None];
         // The bond of a range maker is settled later, but with the same preimage.
-        for slash_maker in [false, true] {
+        for (preimage, slash_maker) in unusable.into_iter().flat_map(|p| [(p, false), (p, true)]) {
             let pool = setup_pool().await;
             let ctx = build_ctx(pool.clone());
             let mut ln = dead_lnd().await;
@@ -1091,7 +1092,8 @@ mod handler_tests {
             let buyer = Keys::generate().public_key();
             let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
             assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
-            sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
+            sqlx::query("UPDATE bonds SET preimage = ? WHERE id = ?")
+                .bind(preimage)
                 .bind(if slash_maker { maker.id } else { taker.id })
                 .execute(ctx.pool())
                 .await
@@ -1111,10 +1113,13 @@ mod handler_tests {
             )
             .await;
 
-            assert!(result.is_err(), "slash the maker: {slash_maker}");
+            assert!(
+                result.is_err(),
+                "slash the maker: {slash_maker}, preimage {preimage:?}"
+            );
             assert!(
                 !settled.get(),
-                "the escrow must not move for this ruling, slash the maker: {slash_maker}"
+                "the escrow must not move for this ruling, slash the maker: {slash_maker}, preimage {preimage:?}"
             );
         }
     }
