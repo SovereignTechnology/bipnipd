@@ -332,15 +332,17 @@ pub async fn plan_bond_ruling(
             continue;
         };
         ruling.kept.insert(bond.id);
+        // The bond of a range maker is settled when the range closes, with the
+        // same preimage. One that does not open would block the share for ever.
+        let Some(preimage) = bond_preimage(&bond)? else {
+            continue;
+        };
         let kind = if is_range && side_is_maker(order, side)? {
             SlashKind::Slice {
                 root: Box::new(root.clone()),
             }
         } else {
-            match bond_preimage(&bond)? {
-                Some(preimage) => SlashKind::Whole { preimage },
-                None => continue,
-            }
+            SlashKind::Whole { preimage }
         };
         ruling.slashes.push(PlannedSlash { side, bond, kind });
     }
