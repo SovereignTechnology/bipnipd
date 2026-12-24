@@ -1148,42 +1148,45 @@ mod tests {
     /// LND is not reachable here, so a refund would be the error that comes back.
     #[tokio::test]
     async fn a_bond_that_does_not_open_stops_the_ruling_before_the_refund() {
-        let pool = setup_pool().await;
-        let ctx = build_ctx(pool.clone());
-        let mut ln = dead_lnd().await;
-        let admin = Keys::generate();
-        let seller = Keys::generate().public_key();
-        let buyer = Keys::generate().public_key();
-        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
-        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
-        sqlx::query("UPDATE orders SET hash = ? WHERE id = ?")
-            .bind("11".repeat(32))
-            .bind(order.id)
-            .execute(ctx.pool())
-            .await
-            .unwrap();
-        sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
-            .bind(taker.id)
-            .execute(ctx.pool())
-            .await
-            .unwrap();
+        // The bond of a range maker is settled later, but with the same preimage.
+        for slash_maker in [false, true] {
+            let pool = setup_pool().await;
+            let ctx = build_ctx(pool.clone());
+            let mut ln = dead_lnd().await;
+            let admin = Keys::generate();
+            let seller = Keys::generate().public_key();
+            let buyer = Keys::generate().public_key();
+            let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+            assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+            sqlx::query("UPDATE orders SET hash = ? WHERE id = ?")
+                .bind("11".repeat(32))
+                .bind(order.id)
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
+                .bind(if slash_maker { maker.id } else { taker.id })
+                .execute(ctx.pool())
+                .await
+                .unwrap();
 
-        let result = admin_cancel_action(
-            &ctx,
-            ruling(order.id, false, true),
-            &admin_event(admin.public_key()),
-            &admin,
-            &mut ln,
-        )
-        .await;
+            let result = admin_cancel_action(
+                &ctx,
+                ruling(order.id, slash_maker, !slash_maker),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+            )
+            .await;
 
-        assert!(
-            matches!(
-                result,
-                Err(MostroInternalErr(ServiceError::UnexpectedError(_)))
-            ),
-            "expected the bond to stop the ruling before the LND cancel, got {result:?}"
-        );
+            assert!(
+                matches!(
+                    result,
+                    Err(MostroInternalErr(ServiceError::UnexpectedError(_)))
+                ),
+                "slash the maker: {slash_maker}, expected the bond to stop the ruling before the LND cancel, got {result:?}"
+            );
+        }
     }
 
     // ── Operator cancel of a still-Pending order ─────────────────────────

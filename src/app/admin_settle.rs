@@ -1081,36 +1081,42 @@ mod handler_tests {
     /// stops the ruling while the escrow is still held.
     #[tokio::test]
     async fn a_bond_that_does_not_open_stops_the_ruling_before_the_settle() {
-        let pool = setup_pool().await;
-        let ctx = build_ctx(pool.clone());
-        let mut ln = dead_lnd().await;
-        let admin = Keys::generate();
-        let seller = Keys::generate().public_key();
-        let buyer = Keys::generate().public_key();
-        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
-        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
-        sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
-            .bind(taker.id)
-            .execute(ctx.pool())
-            .await
-            .unwrap();
-        let settled = std::cell::Cell::new(false);
+        // The bond of a range maker is settled later, but with the same preimage.
+        for slash_maker in [false, true] {
+            let pool = setup_pool().await;
+            let ctx = build_ctx(pool.clone());
+            let mut ln = dead_lnd().await;
+            let admin = Keys::generate();
+            let seller = Keys::generate().public_key();
+            let buyer = Keys::generate().public_key();
+            let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+            assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+            sqlx::query("UPDATE bonds SET preimage = 'sealed1:by another key' WHERE id = ?")
+                .bind(if slash_maker { maker.id } else { taker.id })
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            let settled = std::cell::Cell::new(false);
 
-        let result = admin_settle_action_with_settle(
-            &ctx,
-            ruling(order.id, false, true),
-            &admin_event(admin.public_key()),
-            &admin,
-            &mut ln,
-            async |_, _, _| {
-                settled.set(true);
-                Ok(())
-            },
-        )
-        .await;
+            let result = admin_settle_action_with_settle(
+                &ctx,
+                ruling(order.id, slash_maker, !slash_maker),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| {
+                    settled.set(true);
+                    Ok(())
+                },
+            )
+            .await;
 
-        assert!(result.is_err());
-        assert!(!settled.get(), "the escrow must not move for this ruling");
+            assert!(result.is_err(), "slash the maker: {slash_maker}");
+            assert!(
+                !settled.get(),
+                "the escrow must not move for this ruling, slash the maker: {slash_maker}"
+            );
+        }
     }
 
     /// Closing the dispute waits for the relays, and a restart meanwhile would
