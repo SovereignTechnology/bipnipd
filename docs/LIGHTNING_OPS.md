@@ -451,10 +451,13 @@ not by the call. With the daemon stopped:
    be closed with `AdminCancel` once the daemon runs against the new node
    with `allow_node_change = true`; that path also closes the dispute,
    releases the bonds (their old-node HTLCs refund the users at expiry) and
-   notifies both parties. A `slash_*` in the `BondResolution`, and the
-   range maker bond close, need a settle on the old node and cannot run:
-   those bonds stay `locked`, keep `open_bonds` non-zero and must be
-   marked `failed` by hand as above.
+   notifies both parties. A slash needs a settle on the old node and cannot
+   run: neither a `slash_*` in the `BondResolution` nor the close of a range
+   maker bond with slashed slices. Once the new node answers that it does not
+   know the invoice, the daemon logs that the slash is lost, moves the bond to
+   `released` and pays nobody a share, so nothing has to be marked by hand. To
+   keep a slash, resolve the dispute while the daemon still runs on the old
+   node.
 4. Notify the users involved; the daemon sends nothing for rows changed by
    hand.
 5. Start against the new node. With the counters at zero the guard accepts

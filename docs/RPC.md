@@ -43,8 +43,8 @@ Cancel an order as an admin. Two cases are accepted:
   the old node and is refunded there when it expires, not by this call; the
   daemon logs a warning saying so. Bond releases tolerate the unknown invoice
   the same way, but a `slash_*` (a settle) cannot be executed on a different
-  node: the bond stays `locked`, is counted by `GetMaintenanceStatus`
-  (`open_bonds`) and has to be marked `failed` by hand.
+  node: once that node answers that it does not know the invoice, the daemon
+  logs the slash as lost, moves the bond to `released` and pays no share.
 - An order still pre-trade — `pending`, or `waiting-taker-bond` while a
   taker is mid-bond — with no escrow: an **operator** cancel.
   The row flips to `canceled-by-admin`, the maker and any bonded prospective

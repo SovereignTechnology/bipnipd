@@ -2,14 +2,12 @@ use std::str::FromStr;
 
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
+use crate::app::dispute::{close_dispute_after_resolution, close_dispute_with_ruling};
 use crate::db::{
-    ensure_dispute_finalize_permission, find_dispute_by_order_id, is_assigned_solver,
-    is_dispute_taken_by_admin,
+    ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
 use crate::lightning::LndConnector;
-use crate::nip33::{create_dispute_event_tags, new_dispute_event};
-use crate::util::{enqueue_order_msg, get_order, send_dm, update_order_event};
-use mostro_core::db::Crud;
+use crate::util::{enqueue_order_msg, get_order, update_order_event};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use tracing::{error, info, warn};
@@ -53,9 +51,11 @@ use tracing::{error, info, warn};
 /// - Database update fails
 /// - Nostr publish fails
 ///
-/// Failures *after* the refund are logged and swallowed rather than
-/// returned (DM fan-out, bond resolution), so the handler always runs to
-/// the end once the escrow has moved. Making that tail atomic is #810.
+/// After the refund, only a failure to write the new status with the ruling
+/// is returned: the order is still in dispute then, and the solver can send
+/// the same ruling again. Everything that follows this write is logged and
+/// swallowed (dispute close, DM fan-out, bond settles and releases, range
+/// close), so the handler runs to the end.
 pub async fn admin_cancel_action(
     ctx: &AppContext,
     msg: Message,
@@ -173,19 +173,26 @@ pub async fn admin_cancel_action(
     // resends a corrected directive. See `docs/ANTI_ABUSE_BOND.md` §7.3.
     let bond_resolution = bond::extract_bond_resolution(&msg);
     bond::validate_bond_resolution(pool, &order, &bond_resolution).await?;
+    // The ruling is worked out here for the same reason: a read that fails, or
+    // a bond preimage that is missing or does not open, must stop it while
+    // nothing has moved.
+    let ruling =
+        bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
+            .await?;
 
-    // Resolve the dispute initiator *before* the escrow is touched (#805).
-    // This match rejects orders whose initiator flags are unset or ambiguous,
-    // and `cancel_hold_invoice` below is irreversible: running it first meant
+    // Refuse ambiguous initiator flags *before* the escrow is touched (#805).
+    // `cancel_hold_invoice` below is irreversible: running it first meant
     // a rejected request could still refund the seller while leaving the order
     // in `Dispute`, so the LN side and the DB disagreed with no way back.
     // This initiator check now precedes the refund, as does the counterparty
     // resolution below. What remains after the refund either can't reject the
-    // call (the DM fan-out is best effort) or is a DB/event write whose
-    // atomicity is tracked separately in #810.
-    let dispute_initiator = match (order.seller_dispute, order.buyer_dispute) {
-        (true, false) => "seller",
-        (false, true) => "buyer",
+    // call or is a DB/event write after which the ruling can be repeated.
+    //
+    // Only the refusal happens here, as in `admin_settle`:
+    // `close_dispute_after_resolution` derives the initiator for its event tag
+    // from the same two flags.
+    match (order.seller_dispute, order.buyer_dispute) {
+        (true, false) | (false, true) => {}
         (seller_dispute, buyer_dispute) => {
             // A bare `DisputeEventError` doesn't tell the operator why the
             // cancel bounces. The pair is only reachable through a corrupted
@@ -199,7 +206,7 @@ pub async fn admin_cancel_action(
             );
             return Err(MostroInternalErr(ServiceError::DisputeEventError));
         }
-    };
+    }
 
     // Same reasoning as the initiator check above: resolving the
     // counterparties is pure validation over the `order` snapshot, so it
@@ -230,128 +237,110 @@ pub async fn admin_cancel_action(
         }
     }
 
-    // we check if there is a dispute
-    let dispute = find_dispute_by_order_id(pool, order.id).await;
-
-    if let Ok(mut d) = dispute {
-        let dispute_id = d.id;
-        let opened_at = d.created_at;
-        // we update the dispute
-        d.status = DisputeStatus::SellerRefunded.to_string();
-        d.update(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-        // We create a tag to show status of the dispute
-        let tags = create_dispute_event_tags(
-            DisputeStatus::SellerRefunded.to_string(),
-            dispute_initiator,
-            opened_at,
-            ctx.settings().mostro.name.as_deref(),
-        );
-        // nip33 kind with dispute id as identifier (kind 38386 for disputes)
-        let event = new_dispute_event(my_keys, "", dispute_id.to_string(), tags)
-            .map_err(|e| MostroInternalErr(ServiceError::NostrError(e.to_string())))?;
-
-        // Publish dispute event with update
-        info!("Dispute event to be published: {event:#?}");
-
-        let client = ctx.nostr_client();
-        if let Err(e) = client.send_event(&event).await {
-            error!("Failed to send dispute status event: {}", e);
-        }
-    }
-
-    // We publish a new replaceable kind nostr event with the status updated
-    // and update on local database the status and new event id.
-    let order_updated = update_order_event(my_keys, Status::CanceledByAdmin, &order)
+    // The solver's ruling is stored nowhere else, and the new status refuses a
+    // second one. So its slashes are written with the status, all or nothing:
+    // after an error here the order is still in dispute, and the same ruling
+    // can be sent again (an escrow that is already gone is accepted above).
+    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+    let mut tx = crate::db::begin_write(pool)
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
     // Drop-when: MostroP2P/mostro#810 (upstream makes this write conditional)
     // Compare-and-swap the row against the status we read it in, not a
     // full-row write: a concurrent release/settle may have already moved
     // the order (buyer paid, escrow settled) between the dispute check and
     // here. `crud::update` would silently overwrite that transition and the
     // escrow/bonds would be resolved against a stale snapshot.
-    let cas = sqlx::query("UPDATE orders SET status = ?, event_id = ? WHERE id = ? AND status = ?")
-        .bind(&order_updated.status)
-        .bind(&order_updated.event_id)
+    let cas = sqlx::query("UPDATE orders SET status = ? WHERE id = ? AND status = ?")
+        .bind(Status::CanceledByAdmin.to_string())
         .bind(order.id)
         .bind(Status::Dispute.to_string())
-        .execute(pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
     if cas.rows_affected() == 0 {
+        let _ = tx.rollback().await;
         warn!(
-            "Order {}: cancel lost the race to a concurrent transition; republishing the winning state and skipping bond resolution",
+            "Order {}: cancel lost the race to a concurrent transition; skipping bond resolution",
             order.id
         );
-        crate::util::republish_winning_state_after_cas_miss(pool, my_keys, order.id).await;
         // The cancel did not happen: say so, as the pending-order cancel does,
         // rather than report success for a cancel that never committed.
         return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
     }
-    // We create a Message for cancel
-    let message = Message::new_order(
-        Some(order.id),
-        request_id,
-        msg.get_inner_message_kind().trade_index,
-        Action::AdminCanceled,
-        None,
-    );
+    let ruling = ruling
+        .record(&order, &mut tx)
+        .await
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
+    close_dispute_with_ruling(&mut tx, order.id, DisputeStatus::SellerRefunded).await;
+    tx.commit()
+        .await
+        .map_err(|e| bond::ruling_not_recorded(order.id, e))?;
 
-    let message = message
-        .as_json()
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    // The escrow is already refunded and the order already `CanceledByAdmin`
-    // by this point, so a relay hiccup on a notification must not abort the
-    // handler: an early return here skips the bond resolution below and
-    // strands every `Locked` bond with no retry path (a second admin cancel
-    // is rejected by the `Dispute` guard, and only range maker bonds have a
-    // reconciler). Delivery is best effort, mirroring `notify_bond_slashed`.
-    for (role, destination) in [
-        ("admin", event.sender),
-        ("seller", seller_pubkey),
-        ("buyer", buyer_pubkey),
-    ] {
-        if let Err(e) = send_dm(destination, my_keys, &message, None).await {
-            error!(
-                order_id = %order.id,
-                "admin_cancel: failed to notify the {role} of the cancellation: {e}"
-            );
-        }
-    }
+    // From here on the ruling stands and a second admin cancel is refused by the
+    // `Dispute` guard above, so no failure below may end the handler: the bonds
+    // still have to be settled and released.
 
-    // Phase 2: apply the solver's `BondResolution` to the bond rows
-    // (release-by-default when absent). The buyer/seller pubkeys on
-    // the order row are immutable through the dispute cycle, so the
-    // original `order` snapshot is the right context for resolving
-    // sides to bonds. Slashed bonds have their hold invoices settled
-    // immediately; the recipient payout to the winning counterparty
-    // is still Phase 3's job.
-    // #768: notify each slashed party with a best-effort `BondSlashed`
-    // forfeiture notice, mirroring the timeout-slash path. Only confirmed
-    // slashes are returned, so a dropped settle never produces an untruthful
-    // notice and an idempotent retry never re-notifies.
-    match bond::apply_bond_resolution(
-        pool,
-        ln_client,
-        &order,
-        &bond_resolution,
-        BondSlashReason::LostDispute,
-    )
-    .await
-    {
-        Ok(slashed_rows) => {
-            for slashed in &slashed_rows {
-                bond::notify_bond_slashed(&order, slashed).await;
+    // Publish the canceled order and save the new event id. Only now: relays must
+    // not show a canceled order while it is still in dispute.
+    match update_order_event(my_keys, Status::CanceledByAdmin, &order).await {
+        Ok(published) => {
+            let saved = sqlx::query("UPDATE orders SET event_id = ? WHERE id = ?")
+                .bind(published.event_id)
+                .bind(order.id)
+                .execute(pool)
+                .await;
+            if let Err(e) = saved {
+                error!(
+                    order_id = %order.id,
+                    "admin_cancel: could not save the id of the published event: {e}"
+                );
             }
         }
         Err(e) => {
-            tracing::warn!(
+            error!(
                 order_id = %order.id,
-                "admin_cancel: bond resolution apply failed: {}", e
+                "admin_cancel: could not publish the canceled order; queued for republish: {e}"
             );
+            crate::util::mark_orderbook_publish_failed(order.id);
         }
+    }
+
+    // Publish the end of the dispute, best effort.
+    close_dispute_after_resolution(
+        ctx,
+        &order,
+        DisputeStatus::SellerRefunded,
+        my_keys,
+        "admin cancel",
+    )
+    .await;
+
+    // Queued, as in `admin_settle`: the queue sends a notice again when a relay
+    // fails, and none of them holds up the bonds.
+    for destination in [event.sender, seller_pubkey, buyer_pubkey] {
+        enqueue_order_msg(
+            request_id,
+            Some(order.id),
+            Action::AdminCanceled,
+            None,
+            destination,
+            msg.get_inner_message_kind().trade_index,
+        )
+        .await;
+    }
+
+    // Phase 2: the part of the solver's `BondResolution` that needs LND.
+    // The slashed bonds are recorded by now and have their hold invoices
+    // settled immediately; every other bond is released (all of them when
+    // the payload is absent). The recipient payout to the winning
+    // counterparty is still Phase 3's job.
+    // #768: notify each slashed party with a best-effort `BondSlashed`
+    // forfeiture notice, mirroring the timeout-slash path. Only confirmed
+    // slashes are returned, so a dropped settle never produces an untruthful
+    // notice.
+    for slashed in bond::finish_bond_ruling(pool, ln_client, &order, ruling).await {
+        bond::notify_bond_slashed(&order, &slashed).await;
     }
 
     // Phase 6: a dispute resolution ends the range (no remainder is
@@ -488,8 +477,11 @@ async fn admin_cancel_pending_order(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::bond::{Bond, BondRole, BondState};
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+    use crate::db::find_dispute_by_order_id;
     use crate::lightning::LndConnector;
+    use crate::util::{is_orderbook_publish_queued, ORDERBOOK_QUEUE_TEST_LOCK};
     use sqlx::SqlitePool;
     use std::sync::Arc;
 
@@ -948,9 +940,8 @@ mod tests {
 
     /// Full no-LND cancel path: a seller-initiated dispute with no hold
     /// invoice hash. The dispute row is moved to `SellerRefunded` and the
-    /// order to `CanceledByAdmin`, and the handler runs to completion even
-    /// though the DM fan-out fails here (no process-global Nostr client) —
-    /// notifications are best effort precisely so a relay failure can't skip
+    /// order to `CanceledByAdmin`. The notices are queued, never sent from
+    /// here: the queue tries again when a relay fails, and nothing holds up
     /// the bond resolution that follows them.
     #[tokio::test]
     async fn seller_dispute_without_hash_refunds_and_cancels() {
@@ -970,19 +961,13 @@ mod tests {
             .unwrap()
             .id;
 
-        let result = admin_cancel_action(
-            &ctx,
-            cancel_msg(order.id),
-            &admin_event(admin.public_key()),
-            &admin,
-            &mut ln,
-        )
-        .await;
+        let event = admin_event(admin.public_key());
+        let result = admin_cancel_action(&ctx, cancel_msg(order.id), &event, &admin, &mut ln).await;
 
-        assert!(
-            result.is_ok(),
-            "a failed DM must not abort the handler before bond resolution: {result:?}"
-        );
+        assert!(result.is_ok(), "{result:?}");
+        for party in [event.sender, seller, buyer] {
+            assert_eq!(queued_actions_for(party).await, vec![Action::AdminCanceled]);
+        }
 
         let stored_order = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
         assert_eq!(stored_order.status, Status::CanceledByAdmin.to_string());
@@ -994,6 +979,217 @@ mod tests {
             stored_dispute.status,
             DisputeStatus::SellerRefunded.to_string()
         );
+    }
+
+    /// A sell range whose maker (the seller) and taker both have a bond locked.
+    /// No hash: releasing one needs no LND.
+    async fn disputed_range_with_bonds(
+        pool: &SqlitePool,
+        seller: PublicKey,
+        buyer: PublicKey,
+    ) -> (Order, Bond, Bond) {
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        order.amount = 0;
+        order.fiat_amount = 40;
+        order.min_amount = Some(10);
+        order.max_amount = Some(100);
+        let order = order.create(pool).await.unwrap();
+        let mut bonds = Vec::new();
+        for (party, role) in [(seller, BondRole::Maker), (buyer, BondRole::Taker)] {
+            let mut bond = Bond::new_requested(order.id, party.to_string(), role, 1_000);
+            bond.state = BondState::Locked.to_string();
+            bond.preimage = Some("ab".repeat(32));
+            bonds.push(bond::db::create_bond(pool, bond).await.unwrap());
+        }
+        let taker = bonds.pop().unwrap();
+        (order, bonds.pop().unwrap(), taker)
+    }
+
+    fn ruling(order_id: uuid::Uuid, slash_seller: bool, slash_buyer: bool) -> Message {
+        Message::new_order(
+            Some(order_id),
+            Some(1),
+            None,
+            Action::AdminCancel,
+            Some(Payload::BondResolution(BondResolution {
+                slash_seller,
+                slash_buyer,
+            })),
+        )
+    }
+
+    async fn state_of(pool: &SqlitePool, bond: &Bond) -> String {
+        let bond = Bond::by_id(pool, bond.id).await.unwrap().unwrap();
+        bond.state
+    }
+
+    /// The ruling is stored nowhere but in the solver's message, and a closed
+    /// order takes no second one. So when its slash cannot be written, the
+    /// order stays in dispute with every bond locked, and the solver repeats it.
+    #[tokio::test]
+    async fn a_slash_that_cannot_be_recorded_leaves_the_order_in_dispute() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let event = admin_event(admin.public_key());
+        let ruling = ruling(order.id, true, false);
+        sqlx::query(
+            "CREATE TRIGGER no_slice BEFORE INSERT ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slice failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_cancel_action(&ctx, ruling.clone(), &event, &admin, &mut ln).await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        // No relay is connected here, so an order that is published is queued.
+        assert!(
+            !is_orderbook_publish_queued(order.id),
+            "relays must not show a canceled order while it is still in dispute"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        for bond in [&maker, &taker] {
+            let state = state_of(ctx.pool(), bond).await;
+            assert_eq!(state, BondState::Locked.to_string());
+        }
+        // A closed dispute can no longer be taken over by another solver.
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::InProgress.to_string());
+
+        sqlx::query("DROP TRIGGER no_slice")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        {
+            // The reconciler's tests empty the same queue.
+            let _lock = ORDERBOOK_QUEUE_TEST_LOCK.lock().await;
+            admin_cancel_action(&ctx, ruling, &event, &admin, &mut ln)
+                .await
+                .unwrap();
+            assert!(is_orderbook_publish_queued(order.id));
+        }
+
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        assert!(!stored.event_id.is_empty());
+        // LND is not reachable here, so the maker's bond waits for the sweep,
+        // with the slice recorded against it.
+        let maker = Bond::by_id(ctx.pool(), maker.id).await.unwrap().unwrap();
+        assert_eq!(maker.state, BondState::Locked.to_string());
+        assert_eq!(maker.slashed_share_sats, 400);
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::Released.to_string());
+        assert!(queued_actions_for(seller)
+            .await
+            .contains(&Action::BondSlashed));
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
+    }
+
+    /// The dispute closes in the write that records the ruling. A failure there
+    /// that undoes all of it, as a full disk does, leaves everything to repeat.
+    #[tokio::test]
+    async fn the_dispute_closes_in_the_write_that_records_the_ruling() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER no_close BEFORE UPDATE ON disputes \
+             BEGIN SELECT RAISE(ROLLBACK, 'injected dispute failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+        let event = admin_event(admin.public_key());
+        let ruling = ruling(order.id, false, true);
+
+        let result = admin_cancel_action(&ctx, ruling.clone(), &event, &admin, &mut ln).await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::Locked.to_string());
+
+        sqlx::query("DROP TRIGGER no_close")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        admin_cancel_action(&ctx, ruling, &event, &admin, &mut ln)
+            .await
+            .unwrap();
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::CanceledByAdmin.to_string());
+        let dispute = find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
+    }
+
+    /// A bond without a preimage that opens can never be settled, so its slash can
+    /// never be recorded. The ruling is refused while the escrow is still held:
+    /// LND is not reachable here, so a refund would be the error that comes back.
+    #[tokio::test]
+    async fn a_bond_that_does_not_open_stops_the_ruling_before_the_refund() {
+        let unusable = [Some("sealed1:by another key"), None];
+        // The bond of a range maker is settled later, but with the same preimage.
+        for (preimage, slash_maker) in unusable.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+            let pool = setup_pool().await;
+            let ctx = build_ctx(pool.clone());
+            let mut ln = dead_lnd().await;
+            let admin = Keys::generate();
+            let seller = Keys::generate().public_key();
+            let buyer = Keys::generate().public_key();
+            let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+            assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+            sqlx::query("UPDATE orders SET hash = ? WHERE id = ?")
+                .bind("11".repeat(32))
+                .bind(order.id)
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            sqlx::query("UPDATE bonds SET preimage = ? WHERE id = ?")
+                .bind(preimage)
+                .bind(if slash_maker { maker.id } else { taker.id })
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+
+            let result = admin_cancel_action(
+                &ctx,
+                ruling(order.id, slash_maker, !slash_maker),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+            )
+            .await;
+
+            assert!(
+                matches!(
+                    result,
+                    Err(MostroInternalErr(ServiceError::UnexpectedError(_)))
+                ),
+                "slash the maker: {slash_maker}, preimage {preimage:?}, expected the bond to stop the ruling before the LND cancel, got {result:?}"
+            );
+        }
     }
 
     // ── Operator cancel of a still-Pending order ─────────────────────────

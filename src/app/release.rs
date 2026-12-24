@@ -643,26 +643,30 @@ impl BuyerPayoutSend {
     }
 }
 
-/// Moves an order out of `fiat-sent` or `dispute` into `settled-hold-invoice`, once (issue #904): true for the
-/// one caller whose compare-and-swap did it, false for any other, however it came to ask.
+/// Moves an order out of `fiat-sent` or `dispute` into `settled-hold-invoice`, once (issue #904): the time of
+/// the claim for the one caller whose compare-and-swap did it, `None` for any other, however it came to ask.
 ///
 /// The claim records when it was made and the status it came from, so the scheduler can resolve a claim
 /// whose settle never completed (`crate::db::find_unmarked_release_claims`): until `hold_settled_at` is
 /// written the escrow may not be settled, and nothing may pay out of it.
-async fn claim_release(pool: &Pool<Sqlite>, order_id: uuid::Uuid) -> Result<bool, MostroError> {
+async fn claim_release(
+    pool: &Pool<Sqlite>,
+    order_id: uuid::Uuid,
+) -> Result<Option<i64>, MostroError> {
+    let claimed_at = chrono::Utc::now().timestamp();
     let moved = sqlx::query(
         "UPDATE orders SET status = ?1, release_claimed_at = ?2, release_prior_status = status \
          WHERE id = ?3 AND status IN (?4, ?5)",
     )
     .bind(Status::SettledHoldInvoice.to_string())
-    .bind(chrono::Utc::now().timestamp())
+    .bind(claimed_at)
     .bind(order_id)
     .bind(Status::FiatSent.to_string())
     .bind(Status::Dispute.to_string())
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-    Ok(moved.rows_affected() == 1)
+    Ok((moved.rows_affected() == 1).then_some(claimed_at))
 }
 
 /// Handles the release action for an order, managing the release of funds and subsequent order flow.
@@ -771,14 +775,13 @@ pub async fn release_action(
     // compare-and-swap moves the row out of `FiatSent`/`Dispute` may settle;
     // the loser returns without settling, notifying or paying.
     let prior_status = order.status.clone();
-    let claimed = claim_release(pool, order.id).await?;
-    if !claimed {
+    let Some(claimed_at) = claim_release(pool, order.id).await? else {
         tracing::warn!(
             "Order {} release skipped: another release already claimed it",
             order.id
         );
         return Ok(());
-    }
+    };
 
     // Settle seller hold invoice. If it fails, nothing irreversible has
     // happened and nothing was published, so hand the claim back: the seller
@@ -809,12 +812,13 @@ pub async fn release_action(
     // up while it was still `Accepted` and handed it back
     // (`crate::db::hand_back_release_claim`). The escrow IS settled now, so the
     // release goes forward from there: the marker and the claim are written
-    // together, from any status the claim could have been handed back to.
-    let marked = crate::db::mark_release_settled(pool, order.id).await?;
+    // together, from any status the claim could have been handed back to, unless
+    // a solver has taken the claim over since.
+    let marked = crate::db::mark_release_settled(pool, order.id, claimed_at).await?;
     if !marked {
         tracing::error!(
             "Order {}: hold invoice settled, but the order left the release path before it could be \
-             marked; it needs an operator",
+             marked; unless a solver rules on it, it needs an operator",
             order.id
         );
         return Err(MostroInternalErr(ServiceError::UpdateOrderStatusError));
@@ -3741,11 +3745,11 @@ mod tests {
             order.status = from.to_string();
             let order = order.create(&pool).await.unwrap();
             assert!(
-                claim_release(&pool, order.id).await.unwrap(),
+                claim_release(&pool, order.id).await.unwrap().is_some(),
                 "the first caller wins from {from:?}"
             );
             assert!(
-                !claim_release(&pool, order.id).await.unwrap(),
+                claim_release(&pool, order.id).await.unwrap().is_none(),
                 "the second does not"
             );
             let moved = Order::by_id(&pool, order.id).await.unwrap().unwrap();
@@ -3764,7 +3768,7 @@ mod tests {
         pending.status = Status::Pending.to_string();
         let pending = pending.create(&pool).await.unwrap();
         assert!(
-            !claim_release(&pool, pending.id).await.unwrap(),
+            claim_release(&pool, pending.id).await.unwrap().is_none(),
             "an order not yet paid is nobody's to release"
         );
     }
@@ -3843,6 +3847,60 @@ mod tests {
                 .await
                 .unwrap();
         assert!(settled_at.is_some());
+    }
+
+    /// Its settle hangs for so long that the scheduler hands the order back and a
+    /// solver takes the claim over to rule on it. Then the settle returns.
+    struct OvertakenEscrow(SqlitePool);
+
+    #[async_trait]
+    impl EscrowBackend for OvertakenEscrow {
+        async fn create_hold_invoice(
+            &mut self,
+            _description: &str,
+            _amount: i64,
+        ) -> Result<(String, Vec<u8>, Vec<u8>), MostroError> {
+            Ok(("lnbc1".to_string(), vec![0u8; 32], vec![1u8; 32]))
+        }
+
+        async fn settle_hold_invoice(&mut self, _preimage: &str) -> Result<(), MostroError> {
+            sqlx::query(
+                "UPDATE orders SET status = 'dispute', release_claimed_at = release_claimed_at + 900",
+            )
+            .execute(&self.0)
+            .await
+            .unwrap();
+            Ok(())
+        }
+
+        async fn cancel_hold_invoice(&mut self, _hash: &str) -> Result<(), MostroError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_release_does_not_go_on_once_a_solver_has_taken_its_claim_over() {
+        init_global_config();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let mut order = fiat_sent_sell_order(seller, Keys::generate().public_key());
+        order.status = Status::Dispute.to_string();
+        let order = order.create(&pool).await.unwrap();
+
+        let result = release_action(
+            &ctx,
+            release_message(order.id, None),
+            &create_unwrapped_message_with_pubkey(seller),
+            &Keys::generate(),
+            &mut OvertakenEscrow(pool.clone()),
+        )
+        .await;
+
+        assert!(result.is_err());
+        let db_order = Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(db_order.status, Status::Dispute.to_string());
+        assert!(queued_actions_for(order.id).await.is_empty());
     }
 
     /// A failed settle hands the claim back, so the seller can release again.

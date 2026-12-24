@@ -956,18 +956,38 @@ or a legacy admin client):
    with `apply_to=take` cannot succeed because the seller is the maker
    and has no bond) so the operator can decide whether to widen
    `apply_to`.
-4. On a valid payload: perform the trade resolution (settle or cancel)
-   first, then for each bond marked for slash:
-   1. **Record the slash on the row**: CAS `Locked → PendingSettle`
-      with `slashed_reason = LostDispute`, the payout recipient, and the
-      split per §8.1 (compute `node_share_sats` from the current
-      `slash_node_share_pct` and write it in the same DB update). This
-      comes first because the handler closes the dispute right after
-      this step and its status guard rejects a second resolution: a
-      slash that only lived in the solver's message would be lost with
-      a failed settle. A row that already left `Locked` is not touched
-      and nothing is settled for it.
-   2. **Settle the bond hold invoice** via
+4. On a valid payload: work out which bond each flag slashes and open its
+   preimage (`plan_bond_ruling`). If that fails, nothing has moved and the
+   solver can send another resolution. Then settle or cancel the trade's hold
+   invoice, and after that:
+   1. **Record every slash together with the order's new status**, in one
+      database transaction (`BondRuling::record`): for
+      each bond marked for slash a CAS `Locked → PendingSettle` with
+      `slashed_reason = LostDispute`, the payout recipient, and the split
+      per §8.1 (compute `node_share_sats` from the current
+      `slash_node_share_pct` and write it in the same DB update); for a
+      range maker bond the slice's child row and the running total
+      instead (§11). The status guard rejects a second resolution, so a
+      slash that only lived in the solver's message would be lost if it
+      were not written with the status. If one of these writes fails, none
+      of them stands: the order is still in `dispute`, every bond is still
+      `Locked`, and the solver can send the same resolution again (a trade
+      hold invoice that is already settled or gone is accepted then). The
+      dispute is closed in the same write (if only that row fails, the
+      resolution stands and the log says so), and nothing is published before it.
+      Over Nostr the solver gets no reply to a write that failed: the log names
+      the order that waits for its resolution again. The solver takes over the
+      claim of a release by the seller that was handed back earlier: the
+      scheduler takes that release forward only if the trade settle got no
+      answer, or the daemon stopped before this write, and nobody repeated the
+      resolution for ten minutes. If the write itself fails, the claim is
+      withdrawn. A solver's trade settle waits one minute for LND at most, so the
+      scheduler does not overtake one that is still running. Should the order have
+      left `dispute` all the same, nothing of the resolution is written: the solver
+      gets `CantDo(CantDoReason::NotAllowedByStatus)`, and the log tells the operator
+      to look at the order's bonds. A row that already left `Locked` is not touched
+      and nothing is settled for it; this is logged as an error.
+   2. **Settle the bond hold invoice** (`finish_bond_ruling`) via
       `settle_hold_invoice(preimage)`. This claims the bonded sats into
       Mostro's wallet at slash time. LND's idempotent "already settled"
       response is treated as success.
@@ -998,15 +1018,15 @@ or a legacy admin client):
    Bonds not marked for slash are cancelled (`cancel_hold_invoice`)
    and marked `Released` immediately.
 
-   When both bonds are slashed in a single dispute, this loop runs
-   `settle_hold_invoice` **once per bond** — two HTLCs claimed before
-   the slash step returns.
+   When both bonds are slashed in a single dispute, both slashes are
+   recorded before the first settle, then `settle_hold_invoice` runs
+   **once per bond** — two HTLCs claimed before the slash step returns.
 5. **Notify each slashed party** with a best-effort `Action::BondSlashed`
    forfeiture notice carrying the slashed amount ([issue #768](https://github.com/MostroP2P/mostro/issues/768)).
    This mirrors the timeout-slash path (§9): a settle/cancel resolution
    otherwise produces the **same** order message whether or not a bond was
    slashed, leaving the loser with no protocol signal that they forfeited a
-   bond. `apply_bond_resolution` returns the bond rows whose slash **this
+   bond. `finish_bond_ruling` returns the bond rows whose slash **this
    call finished** (the row reached `PendingPayout`, or a range slice child
    row was freshly inserted); the handler sends one notice per returned row.
    A failed settle (bond left `PendingSettle`) and an idempotent admin retry
@@ -1045,7 +1065,13 @@ sats are already in Mostro's wallet.
 - Both flags true with both bonds present (Phase 5 onward) → both rows
   in `PendingPayout`.
 - Non-admin sending `BondResolution` → rejected before processing.
-- Confirmed slash → `apply_bond_resolution` returns the slashed row(s) and
+- A slash that cannot be recorded → the handler fails, the order is still
+  in `dispute` and every bond still `Locked`; the repeated resolution
+  slashes.
+- A bond preimage that is missing or does not open, also that of a range
+  maker's bond → the handler fails before the escrow is settled or
+  cancelled.
+- Confirmed slash → `finish_bond_ruling` returns the slashed row(s) and
   the handler sends `Action::BondSlashed` to each slashed party (#768);
   `null` payload / no slash → no row, no notice.
 - Failed settle → bond left `PendingSettle` with the slash reason and the
@@ -1252,8 +1278,8 @@ must land hand-in-hand with the client adoption. See §14.3.
   neither the bonded user (`bond.pubkey`) nor a co-slashed party.
   **The recipient is fixed at slash time (MOSTRO-006).** Every slash
   writes the winner's pubkey to `bonds.payout_recipient` while the
-  order still names both sides — `slash_one` in its
-  `Locked → PendingPayout` CAS, `record_maker_slice_slash` in the child
+  order still names both sides — `record_slash` in its
+  `Locked → PendingSettle` CAS, `insert_maker_slice_slash` in the child
   insert — and the scheduler uses that column when it is set. The
   reason: a waiting-state timeout runs `edit_pubkeys_order` right after
   the slash, clearing the responsible taker's pubkeys from the order
@@ -1426,7 +1452,7 @@ must land hand-in-hand with the client adoption. See §14.3.
   during `PendingPayout` ticks → split is unaffected.
 - **Slash-time settle (Phase 2 contract)**: dispute resolution with
   `slash_buyer=true` → `settle_hold_invoice` runs exactly once for
-  the slashed bond before `apply_bond_resolution` returns; the row
+  the slashed bond before `finish_bond_ruling` returns; the row
   enters `PendingPayout` only after the HTLC is claimed. Verify the
   call count from the LND stub and the row state in one go.
 - **Slash-both settles two HTLCs**: both `slash_seller=true` and
@@ -1644,9 +1670,8 @@ adding maker bond rows to the lookup.
 `bond::slash_or_release_on_timeout` (`src/app/bond/slash.rs`), called
 from `scheduler::job_cancel_orders` in the persist-success branch that
 previously did an unconditional Phase 1 release. It reuses the Phase 2
-`apply_bond_resolution` primitive, deriving a `BondResolution` from the
-§9.2 responsibility table; the §3.1 buyer/seller → bond mapping baked
-into that primitive resolves the responsible party's bond row. The bond
+`slash_one` primitive; the responsible side comes from the §9.2 table, and
+the §3.1 buyer/seller → bond mapping resolves that party's bond row. The bond
 config is passed in (the scheduler hands it `Settings::get_bond()`)
 rather than read from the global, so the gate is unit-testable. The
 slash notice uses `Action::BondSlashed` (mostro-core **0.11.5**).
@@ -2011,7 +2036,7 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
   stays `Locked` for the whole range life. Each maker slice slash inserts a
   child row (`PendingPayout`) and accumulates `slashed_share_sats` **without
   settling**. The Phase 3 payout scheduler skips any child row whose parent
-  is still `Locked` (`child_payout_blocked_by_locked_parent`). At range
+  is not `Slashed` (`child_payout_blocked_by_locked_parent`). At range
   close the parent HTLC is settled **once**, the per-child counterparty
   shares are paid, and the unslashed remainder is refunded to the maker.
   Mostro never fronts liquidity. (The alternative — eager per-child payout —
@@ -2022,6 +2047,23 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
   atomic SQLite transaction — so `Locked` is the sole in-flight state and the
   `Locked`-keyed reconciliation sweep covers every crash window (a retry
   re-settles harmlessly, since LND reports "already settled").
+- **A parent with a slashed slice is never released.** `release_bond`
+  refuses it in the same statement that would mark it `Released`, and the
+  slice insert requires a `Locked` parent, so the maker never gets the bond
+  back while a share of it is still owed. The close or the sweep settles it.
+- **A share whose parent HTLC is gone is lost.** LND cancels an accepted
+  hold invoice by itself shortly before its CLTV expiry. The parent then
+  goes to `Released`, the maker has the whole bond back, and the payout job
+  moves child rows without a `payout_payment_hash` to `Released`, clears
+  their slash metadata, and logs an error. If the daemon missed that cancel,
+  the close finds out when its settle fails: it then looks the invoice up,
+  and only a clear answer that LND no longer holds the HTLC releases the
+  parent. A child with a payment hash may have been paid by an older version.
+  The payout job asks LND about that payment on every pass and never sends
+  one: a succeeded payment finishes the row (logged as an error, because the
+  node bore the cost), a failed one is taken off the row so that it can end
+  as above, and while LND cannot tell, the row waits with a warning for the
+  operator.
 - **Slash share is computed in fiat, not sats.** The literal §11.2 formula
   divides sats by sats, but the slice sats and the bond-notional sats are
   quoted at *different* prices (take time vs publication time), so that
@@ -2067,6 +2109,9 @@ carries `parent_bond_id` / `child_order_id` / `slashed_share_sats`).
   descendant) is in a terminal status and re-invokes the (idempotent) close
   for each. A legitimately-open range — whose maker bond is `Locked` by
   design — is never touched, since at least one descendant is non-terminal.
+  Every slash is recorded before the status that ends its slice, or in the
+  same transaction, so the sweep never releases a bond that a slash is still
+  on its way to.
   So a close failure **no longer relies solely on the CLTV safety net**; the
   sweep is the primary recovery and CLTV is the last-resort backstop. The
   range-tree terminality check walks `range_parent_id` downward with a

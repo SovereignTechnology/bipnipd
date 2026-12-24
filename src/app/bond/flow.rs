@@ -543,7 +543,9 @@ pub(crate) async fn release_bond_with<L: CancelLightning + Send>(
     let mut snapshot = bond.clone();
     for attempt in 0..MAX_ATTEMPTS {
         match release_bond_if_state_with(pool, &snapshot, ln).await? {
-            ReleaseBondOutcome::Released | ReleaseBondOutcome::AlreadyTerminal => return Ok(()),
+            ReleaseBondOutcome::Released
+            | ReleaseBondOutcome::AlreadyTerminal
+            | ReleaseBondOutcome::SliceSlashed => return Ok(()),
             ReleaseBondOutcome::StateMoved => {
                 let Some(fresh) = Bond::by_id(pool, bond.id)
                     .await
@@ -599,6 +601,9 @@ pub(crate) enum ReleaseBondOutcome {
     /// a concurrent `Locked` alone). Exit paths re-read and retry via
     /// [`release_bond`].
     StateMoved,
+    /// A slice of this range maker bond was slashed, so the bond is settled
+    /// at range close and never released. Row and invoice are untouched.
+    SliceSlashed,
 }
 
 /// Release only if the bond is still in `bond.state`. Used by the
@@ -636,17 +641,44 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     // overwrite a concurrent `Locked` row — including `locked_at` — after
     // cancelling the winner's HTLC. A miss means that row already moved;
     // leave it, and do not cancel.
+    //
+    // A parent with a slashed slice is refused in the same statement. The
+    // slice insert (`slash::record_maker_slice_slash`) requires a `Locked`
+    // parent, so whichever of the two commits first shuts the other out: the
+    // maker never gets the bond back while a share of it is still paid out.
+    // Drop-when: MostroP2P/mostro#1194 (upstream keeps a release and a slice slash apart)
     let released_at = Utc::now().timestamp();
-    let claimed =
-        sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state = ?")
-            .bind(BondState::Released.to_string())
-            .bind(released_at)
-            .bind(bond.id)
-            .bind(&bond.state)
-            .execute(pool)
-            .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let claimed = sqlx::query(
+        "UPDATE bonds SET state = ?, released_at = ? \
+         WHERE id = ? AND state = ? \
+           AND NOT EXISTS ( \
+             SELECT 1 FROM bonds slice \
+             WHERE slice.parent_bond_id = bonds.id AND slice.child_order_id IS NOT NULL)",
+    )
+    .bind(BondState::Released.to_string())
+    .bind(released_at)
+    .bind(bond.id)
+    .bind(&bond.state)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
     if claimed.rows_affected() == 0 {
+        let slice_slashed: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM bonds WHERE parent_bond_id = ? AND child_order_id IS NOT NULL)",
+        )
+        .bind(bond.id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        if slice_slashed {
+            info!(
+                bond_id = %bond.id,
+                order_id = %bond.order_id,
+                "release_bond: a slice of this bond was slashed; it is settled at range close instead"
+            );
+            return Ok(ReleaseBondOutcome::SliceSlashed);
+        }
         info!(
             bond_id = %bond.id,
             order_id = %bond.order_id,
@@ -1673,6 +1705,31 @@ pub async fn expire_unpaid_maker_bonds(
     Ok(closed)
 }
 
+/// Mark a bond `Released` whose HTLC LND no longer holds. Returns whether this
+/// call moved the row.
+///
+/// Only the state, and only over an active one: a slash recorded since the
+/// caller read the row owns it, and a full-row write would erase that. A range
+/// maker bond with slashed slices is released too: its HTLC is gone, and the
+/// payout job ends the shares it can no longer fund.
+// Drop-when: 2027-03-01 (review: is this write conditional upstream?)
+pub(super) async fn mark_released_htlc_gone(
+    pool: &Pool<Sqlite>,
+    bond_id: Uuid,
+) -> Result<bool, MostroError> {
+    let released =
+        sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state IN (?, ?)")
+            .bind(BondState::Released.to_string())
+            .bind(Utc::now().timestamp())
+            .bind(bond_id)
+            .bind(BondState::Requested.to_string())
+            .bind(BondState::Locked.to_string())
+            .execute(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(released.rows_affected() == 1)
+}
+
 /// Subscriber callback for `InvoiceState::Canceled`: bond never locked
 /// (taker abandoned the invoice, LND auto-canceled on expiration, or
 /// the bond was cancelled by `release_bond` because another concurrent
@@ -1701,13 +1758,9 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
         return Ok(());
     }
 
-    let mut updated = bond.clone();
-    updated.state = BondState::Released.to_string();
-    updated.released_at = Some(Utc::now().timestamp());
-    updated
-        .update(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if !mark_released_htlc_gone(pool, bond.id).await? {
+        return Ok(());
+    }
 
     info!(
         "Bond {} marked Released after LND cancel (order {})",
@@ -3633,6 +3686,34 @@ mod tests {
         assert!(after.released_at.is_none());
     }
 
+    /// A range maker bond with a recorded slice slash must be settled at
+    /// range close, never released: the maker would get the whole bond back
+    /// while the slice's share is still paid out. The caller here holds a
+    /// snapshot from before the slash.
+    #[tokio::test]
+    async fn release_bond_refuses_a_parent_with_a_slashed_slice() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let mut parent = make_bond(order_id, BondState::Locked);
+        parent.role = BondRole::Maker.to_string();
+        parent.hash = None;
+        let parent = create_bond(&pool, parent).await.unwrap();
+        let mut child = make_bond(order_id, BondState::PendingPayout);
+        child.role = BondRole::Maker.to_string();
+        child.hash = None;
+        child.parent_bond_id = Some(parent.id);
+        child.child_order_id = Some(order_id);
+        create_bond(&pool, child).await.unwrap();
+
+        release_bond(&pool, &parent).await.unwrap();
+        release_bonds_for_order(&pool, order_id).await.unwrap();
+
+        let after = Bond::by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(after.state, BondState::Locked.to_string());
+        assert_eq!(after.released_at, None);
+    }
+
     /// Exit path: a `Requested` snapshot released after the row locked
     /// must still cancel — re-read and retry from `Locked` so expiry /
     /// cancel jobs do not strand the HTLC (grunch on #986).
@@ -4137,6 +4218,30 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(after.state, BondState::PendingSettle.to_string());
+        assert_eq!(after.released_at, None);
+    }
+
+    /// The callback writes only the state, and only over an active one: a
+    /// slash recorded or settled meanwhile keeps its row.
+    #[tokio::test]
+    async fn canceled_callback_leaves_a_settled_slash_alone() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let mut b = make_bond(order_id, BondState::PendingPayout);
+        b.hash = Some("a".repeat(64));
+        b.slashed_reason = Some("lost-dispute".to_string());
+        create_bond(&pool, b).await.unwrap();
+
+        on_bond_invoice_canceled(&"a".repeat(64), &pool)
+            .await
+            .expect("a settled slash is a no-op");
+
+        let after = find_bond_by_hash(&pool, &"a".repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, BondState::PendingPayout.to_string());
         assert_eq!(after.released_at, None);
     }
 
