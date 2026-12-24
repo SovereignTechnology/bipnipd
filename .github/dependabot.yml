@@ -21,10 +21,14 @@ updates:
         patterns: ['*']
         update-types: ['minor']
     ignore:
-      # Key and event types must be the ones bipnip-core uses, so these two move together with its pin.
+      # bipnip-core's functions take and return these crates' types, so they move together with its pin.
       - dependency-name: 'nostr'
         update-types: ['version-update:semver-minor', 'version-update:semver-major']
       - dependency-name: 'nostr-sdk'
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'secp256k1'
+        update-types: ['version-update:semver-minor', 'version-update:semver-major']
+      - dependency-name: 'sqlx'
         update-types: ['version-update:semver-minor', 'version-update:semver-major']
     cooldown:
       default-days: 7
