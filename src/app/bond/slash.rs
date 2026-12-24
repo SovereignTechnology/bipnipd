@@ -283,8 +283,8 @@ enum SlashKind {
 
 /// Work out what `resolution` does to the bonds of `order`. Reads only; the
 /// writes come in [`BondRuling::record`]. Call it before the escrow is touched:
-/// a bond preimage that does not open can never be settled, so that ruling must
-/// be refused while the solver can still give another.
+/// a bond whose preimage is missing or does not open can never be settled, so
+/// that ruling must be refused while the solver can still give another.
 ///
 /// `reason` is `LostDispute`: the timeout slash has its own dispatch
 /// ([`slash_or_release_on_timeout`]).
@@ -333,10 +333,14 @@ pub async fn plan_bond_ruling(
         };
         ruling.kept.insert(bond.id);
         // The bond of a range maker is settled when the range closes, with the
-        // same preimage. One that does not open would block the share for ever.
-        let Some(preimage) = bond_preimage(&bond)? else {
-            continue;
-        };
+        // same preimage. One that is missing or does not open would block the
+        // share for ever.
+        let preimage = bond_preimage(&bond)?.ok_or_else(|| {
+            MostroInternalErr(ServiceError::UnexpectedError(format!(
+                "bond {} has no preimage, so it cannot be slashed",
+                bond.id
+            )))
+        })?;
         let kind = if is_range && side_is_maker(order, side)? {
             SlashKind::Slice {
                 root: Box::new(root.clone()),

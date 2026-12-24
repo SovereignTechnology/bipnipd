@@ -174,7 +174,8 @@ pub async fn admin_cancel_action(
     let bond_resolution = bond::extract_bond_resolution(&msg);
     bond::validate_bond_resolution(pool, &order, &bond_resolution).await?;
     // The ruling is worked out here for the same reason: a read that fails, or
-    // a bond preimage that does not open, must stop it while nothing has moved.
+    // a bond preimage that is missing or does not open, must stop it while
+    // nothing has moved.
     let ruling =
         bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
             .await?;

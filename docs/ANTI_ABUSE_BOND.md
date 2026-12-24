@@ -1068,8 +1068,9 @@ sats are already in Mostro's wallet.
 - A slash that cannot be recorded → the handler fails, the order is still
   in `dispute` and every bond still `Locked`; the repeated resolution
   slashes.
-- A bond preimage that does not open, also that of a range maker's bond →
-  the handler fails before the escrow is settled or cancelled.
+- A bond preimage that is missing or does not open, also that of a range
+  maker's bond → the handler fails before the escrow is settled or
+  cancelled.
 - Confirmed slash → `finish_bond_ruling` returns the slashed row(s) and
   the handler sends `Action::BondSlashed` to each slashed party (#768);
   `null` payload / no slash → no row, no notice.
