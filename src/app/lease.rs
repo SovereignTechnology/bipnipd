@@ -657,6 +657,7 @@ async fn bond_step(
             payer_trade_pubkey: &lease.buyer_trade_pubkey,
             amount_sat: row.offer.bond_sat,
             cltv_delta: bond_cltv_delta(window),
+            expiry_secs: BOND_PAY_WINDOW_SECS,
             description: &description,
         };
         let invoice = liquidity_bond::request(pool, node, &request, now).await?;
@@ -2951,6 +2952,7 @@ mod tests {
         let (seller, buyer) = (Party::new(), Party::new());
         let (id, contract, hash) = bonded_take(&ctx, &seller, &buyer).await;
         assert_eq!(node.hold(&hash), Some(HoldState::Open));
+        assert_eq!(node.expiry(&hash), Some(BOND_PAY_WINDOW_SECS as u32));
         // The seller knows nothing yet, the buyer has no seller key yet, and the seller cannot
         // act on a take it was never sent.
         assert_eq!(count(&seller, Action::TakeLease).await, 0);

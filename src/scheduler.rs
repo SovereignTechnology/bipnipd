@@ -82,15 +82,17 @@ pub async fn start_scheduler(ctx: AppContext) {
 /// (`app::ring::bond_pass_now`): the one liquidity step that uses this
 /// instance's node, and only on an instance whose operator turned bonds on
 /// (`[liquidity]` in settings.toml). Such an instance also publishes its
-/// node binding here, once per run.
+/// node binding here and looks after it
+/// (`app::liquidity_bond::publish_node_binding`).
 ///
 /// Once a minute it also publishes the outcomes this instance signed about
 /// the rings and lease bonds it saw end (`app::liquidity_outcome`).
 async fn job_lease_housekeeping(ctx: AppContext) {
     tokio::spawn(async move {
         let mut tick: u64 = 0;
+        let mut binding = crate::app::liquidity_bond::OwnBinding::default();
         loop {
-            crate::app::liquidity_bond::publish_node_binding(&ctx).await;
+            crate::app::liquidity_bond::publish_node_binding(&ctx, &mut binding).await;
             tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
             tick += 1;
             crate::app::ring::bond_pass_now(&ctx).await;

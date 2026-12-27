@@ -38,13 +38,16 @@ use crate::lightning::invoice::{decode_invoice, validate_payout_invoice};
 use bipnip_ln::{BackendError, HoldInvoiceRequest, HoldState, LightningBackend, PaymentState};
 use bitcoin::hashes::{sha256, Hash};
 use mostro_core::bond::{payout_sat, routing_reserve_sat, BOND_CLAIM_WINDOW_SECS};
-use mostro_core::node_binding::{Action as BindingAction, Network, SignedStatement, Statement};
+use mostro_core::node_binding::{
+    latest_for_node, Action as BindingAction, Network, SignedStatement, Statement,
+    KIND_NODE_BINDING, MAX_FUTURE_SKEW_SECS,
+};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::{Event, FinalizeEvent, Keys};
 use sqlx::{Row, SqlitePool};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use uuid::Uuid;
 
 /// A bond of a ring member.
@@ -67,7 +70,7 @@ pub const PAID: &str = "paid";
 /// Taken and never claimed in time.
 pub const FORFEITED: &str = "forfeited";
 
-/// How long a member has to pay its bond invoice.
+/// The longest a member has to pay its bond invoice. A ring with a short window gives less.
 pub const BOND_PAY_WINDOW_SECS: u64 = 3_600;
 /// Most payouts tried for one bond.
 const MAX_PAYOUT_ATTEMPTS: i64 = 10;
@@ -177,7 +180,7 @@ pub fn settings() -> LiquiditySettings {
 #[cfg(test)]
 pub fn settings() -> LiquiditySettings {
     SETTINGS.get().cloned().unwrap_or(LiquiditySettings {
-        bonds: true,
+        bonds: testing::BONDS_OFF.try_with(|_| ()).is_err(),
         require_seller_in_graph: false,
         // Verdicts come at the window's end in tests; `grace_over` has tests of its own.
         bond_grace_blocks: 0,
@@ -428,6 +431,9 @@ pub struct Request<'a> {
     pub amount_sat: u64,
     /// Final CLTV delta of the hold invoice: how long the payment can stay locked, in blocks.
     pub cltv_delta: u32,
+    /// How long the invoice can be paid, in seconds: at least 1, at most
+    /// [`BOND_PAY_WINDOW_SECS`].
+    pub expiry_secs: u64,
     /// Shown to the payer; no secrets.
     pub description: &'a str,
 }
@@ -454,7 +460,7 @@ pub async fn request(
         .add_hold_invoice(&HoldInvoiceRequest {
             payment_hash: payment_hash.clone(),
             amount_msat,
-            expiry_secs: BOND_PAY_WINDOW_SECS as u32,
+            expiry_secs: req.expiry_secs.clamp(1, BOND_PAY_WINDOW_SECS) as u32,
             cltv_delta: req.cltv_delta,
             description: req.description.to_string(),
         })
@@ -969,28 +975,291 @@ pub async fn node_binding_event(
     Ok(event)
 }
 
-static BINDING_PUBLISHED: AtomicBool = AtomicBool::new(false);
+/// How often the relays are asked whether this instance's node binding still stands.
+const BINDING_LOOK_EVERY_SECS: u64 = 600;
+/// How long such a look reads from one relay.
+const BINDING_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many events a look asks a relay for at a time.
+const BINDING_PAGE: usize = 100;
+/// How long a whole look, with what follows from it, may hold up the scheduler.
+const BINDING_LOOK_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// On an instance that takes bonds, publishes its node binding to its relays: once per run,
-/// tried again until it has gone out. Does nothing on an instance without bonds.
-pub async fn publish_node_binding(ctx: &crate::app::context::AppContext) {
-    if !settings().bonds || BINDING_PUBLISHED.load(Ordering::Relaxed) {
+/// This instance's node binding, as this run publishes it. The scheduler keeps one for the run.
+#[derive(Default)]
+pub struct OwnBinding {
+    /// The event that stands for this run; none until the node has signed the first one.
+    event: Option<Event>,
+    /// The date of the first one.
+    since: u64,
+    /// True once a relay has taken one.
+    sent: bool,
+    /// When the first one was signed, and from then on when the relays were last asked.
+    looked_at: u64,
+    /// True once the node's owner was seen to have revoked: nothing more is published.
+    revoked: bool,
+}
+
+/// What a look at the relays asks of this instance.
+#[derive(Debug, PartialEq, Eq)]
+enum AfterLook<'a> {
+    /// Nothing.
+    Leave,
+    /// To send the event it already signed again.
+    SendAgain,
+    /// To sign a new binding: this statement took the place of its own.
+    Renew(&'a SignedStatement),
+    /// To publish nothing more: the node's owner took the node back with this statement.
+    Stop(&'a SignedStatement),
+}
+
+/// Decides what follows from what the relays `held` about our node at `now`; `None` when they
+/// could not be asked. The node's newest statement counts, as it does for members' agents, with
+/// `ours` among them.
+///
+/// A revocation dated `since` this run's first binding or later ends the run whatever came after
+/// it: another binding, or a new one of ours, signed before the revocation could be read.
+fn after_look<'a>(
+    held: Option<&'a [SignedStatement]>,
+    ours: &'a SignedStatement,
+    since: u64,
+    now: u64,
+) -> AfterLook<'a> {
+    let Some(held) = held else {
+        return AfterLook::Leave;
+    };
+    let own = &ours.statement;
+    let revocations = held
+        .iter()
+        .filter(|signed| signed.statement.action == BindingAction::Revoke)
+        .filter(|signed| signed.statement.created_at >= since);
+    if let Some(revoked) = revocations.max_by_key(|signed| signed.statement.created_at) {
+        return AfterLook::Stop(revoked);
+    }
+    let binds_us = |signed: &SignedStatement| {
+        let says = &signed.statement;
+        says.action == BindingAction::Bind
+            && says.nostr_pubkey == own.nostr_pubkey
+            && says.network == own.network
+    };
+    // Of two bindings of one second the last one counts below. That is to be the one against us:
+    // members' agents hold their payments then.
+    let mut held: Vec<_> = held.iter().collect();
+    held.sort_by_key(|signed| !binds_us(signed));
+    let newest_of = |all: Vec<&'a SignedStatement>| latest_for_node(&own.node_pubkey, all, now);
+
+    let all = std::iter::once(ours).chain(held.iter().copied()).collect();
+    match newest_of(all).filter(|newest| !binds_us(newest)) {
+        Some(newest) if now > newest.statement.created_at => AfterLook::Renew(newest),
+        // Dated ahead of our clock: a new one would lose to it. A later look can do it.
+        Some(_) => AfterLook::Leave,
+        // Ours stands. Members' agents must also find it: they see only what the relays hold.
+        None => match newest_of(held) {
+            Some(shown) if binds_us(shown) => AfterLook::Leave,
+            // Not a new one: its date would outrank a revocation we could not read.
+            _ => AfterLook::SendAgain,
+        },
+    }
+}
+
+/// What the relays hold about `node` at `now`, whoever published it: every statement fully
+/// verified, one that does not check passed over. What is older than the newest may be missing.
+/// `None` when no relay answered.
+async fn binding_statements(
+    client: &nostr_sdk::prelude::Client,
+    node: &secp256k1::PublicKey,
+    now: u64,
+) -> Option<Vec<SignedStatement>> {
+    use nostr_sdk::prelude::RelayCapabilities;
+
+    let relays = client
+        .relays()
+        .with_capabilities(RelayCapabilities::READ)
+        .await;
+    // Each relay on its own: the client's own fetch does not say which of them answered.
+    let reads = relays
+        .into_values()
+        .map(|relay| async move { statements_on(&relay, node, now).await });
+    let answers = futures::future::join_all(reads).await;
+    let answers: Vec<_> = answers.into_iter().flatten().collect();
+    (!answers.is_empty()).then(|| answers.concat())
+}
+
+/// What one relay holds, for [`binding_statements`]. `None` when it did not answer, or could not
+/// be read as far back as needed.
+///
+/// Anyone can publish events that name the node, and a relay gives its newest ones first and only
+/// so many at a time. So this reads on until what is left is older than a statement that checks.
+async fn statements_on(
+    relay: &nostr_sdk::prelude::Relay,
+    node: &secp256k1::PublicKey,
+    now: u64,
+) -> Option<Vec<SignedStatement>> {
+    use nostr_sdk::prelude::{Filter, Kind, Timestamp};
+
+    let asked = tokio::time::Instant::now();
+    let mut held = Vec::new();
+    // Nothing dated later counts yet, as in `latest_for_node`.
+    let mut until = now.saturating_add(MAX_FUTURE_SKEW_SECS);
+    for page in 0.. {
+        let filter = Filter::new()
+            .kind(Kind::Custom(KIND_NODE_BINDING))
+            .identifier(node.to_string())
+            .until(Timestamp::from(until))
+            .limit(BINDING_PAGE);
+        let left = BINDING_FETCH_TIMEOUT.saturating_sub(asked.elapsed());
+        let events = relay.fetch_events(filter).timeout(left).await;
+        // A relay that stays silent or hangs up gives no events and no error either.
+        let answered = asked.elapsed() < BINDING_FETCH_TIMEOUT && relay.status().is_connected();
+        let events = match events {
+            Ok(events) if answered || !events.is_empty() => events,
+            _ if page == 0 => return None,
+            _ => break,
+        };
+        held.extend(
+            events
+                .iter()
+                .filter_map(|event| SignedStatement::from_event(event).ok())
+                .filter(|signed| signed.statement.node_pubkey == *node),
+        );
+        let short = events.len() < BINDING_PAGE;
+        let dates = events.iter().map(|event| event.created_at.as_secs());
+        let oldest = dates.min().unwrap_or(until);
+        if held
+            .iter()
+            .any(|signed| short || signed.statement.created_at > oldest)
+        {
+            return Some(held);
+        }
+        if oldest >= until {
+            if short {
+                return Some(held);
+            }
+            // This one second holds more than a page shows.
+            break;
+        }
+        until = oldest;
+    }
+    tracing::warn!(
+        "liquidity bonds: {} holds more about this instance's node than can be read",
+        relay.url()
+    );
+    None
+}
+
+/// Looks after `own` binding when a look is due, and publishes it while it has not gone out.
+///
+/// It is signed once: tried again with a new date, it would outrank a revocation made since the
+/// first try.
+async fn binding_step(
+    own: &mut OwnBinding,
+    client: &nostr_sdk::prelude::Client,
+    node: &dyn LightningBackend,
+    keys: &Keys,
+    now: u64,
+) -> Result<(), MostroError> {
+    if own.revoked {
+        return Ok(());
+    }
+    if own.event.is_none() {
+        own.event = Some(node_binding_event(node, keys, now).await?);
+        own.since = now;
+        own.looked_at = now;
+    }
+    if now.abs_diff(own.looked_at) >= BINDING_LOOK_EVERY_SECS {
+        own.looked_at = now;
+        let look = look_after_binding(own, client, node, keys, now);
+        return tokio::time::timeout(BINDING_LOOK_TIMEOUT, look)
+            .await
+            .map_err(|_| broken("a look at the relays took too long"))?;
+    }
+    if let (false, Some(event)) = (own.sent, &own.event) {
+        crate::publish::send_event_first_ack(client, event, |_| {}).await?;
+        own.sent = true;
+        tracing::info!("liquidity bonds: this instance's node binding is published");
+    }
+    Ok(())
+}
+
+/// One look at the relays, and what follows from it. A new binding is dated `now`, which is
+/// before the relays were asked: a revocation made in the meantime outranks it.
+async fn look_after_binding(
+    own: &mut OwnBinding,
+    client: &nostr_sdk::prelude::Client,
+    node: &dyn LightningBackend,
+    keys: &Keys,
+    now: u64,
+) -> Result<(), MostroError> {
+    let Some(event) = &own.event else {
+        return Ok(());
+    };
+    let ours = SignedStatement::from_event(event)
+        .map_err(|_| broken("the instance's node binding does not verify"))?;
+    let held = binding_statements(client, &ours.statement.node_pubkey, now).await;
+    match after_look(held.as_deref(), &ours, own.since, now) {
+        AfterLook::Leave => {}
+        AfterLook::SendAgain => {
+            crate::publish::send_event_first_ack(client, event, |_| {}).await?;
+            own.sent = true;
+            tracing::info!("liquidity bonds: the relays did not hold the node binding; sent again");
+        }
+        AfterLook::Renew(newest) => {
+            tracing::warn!(
+                "liquidity bonds: a binding of this instance's node to {} on {}, dated {}, took \
+                 the place of its own; publishing a new one",
+                newest.statement.nostr_pubkey,
+                newest.statement.network.as_str(),
+                newest.statement.created_at
+            );
+            let event = node_binding_event(node, keys, now).await?;
+            crate::publish::send_event_first_ack(client, &event, |_| {}).await?;
+            own.event = Some(event);
+            own.sent = true;
+        }
+        AfterLook::Stop(revoked) => {
+            own.revoked = true;
+            let outranked = own.sent && ours.statement.created_at > revoked.statement.created_at;
+            tracing::error!(
+                "liquidity bonds: the owner of this instance's node revoked its binding to {}, \
+                 dated {}. The binding is not published again in this run, and {}. Turn bonds \
+                 off, or restart with them on to bind the node again",
+                revoked.statement.nostr_pubkey,
+                revoked.statement.created_at,
+                if outranked {
+                    "members may still pay bonds: a newer binding went out before the revocation \
+                     could be read, so revoke once more"
+                } else {
+                    "members will not pay bonds"
+                }
+            );
+        }
+    }
+    Ok(())
+}
+
+/// On an instance that takes bonds, publishes its node binding to its relays, tried again until
+/// it has gone out, and from then on looks about every ten minutes whether it still stands:
+/// members' agents go by the node's newest statement, whoever published it.
+///
+/// - Another key or another network took its place: a new binding is published, one per look.
+/// - The relays hold no statement at all, or only an older binding to another key or network:
+///   the same event is sent again.
+/// - The node's owner revoked since this run's first binding: nothing more is published in this
+///   run, whatever was published after the revocation. It takes the node back, and undoing it
+///   here would defeat it. Restarting the instance with bonds on
+///   publishes a new binding: that is the operator's deliberate word.
+///
+/// Does nothing on an instance without bonds.
+pub async fn publish_node_binding(ctx: &crate::app::context::AppContext, own: &mut OwnBinding) {
+    if !settings().bonds {
         return;
     }
-    let published = async {
+    let step = async {
         let node = node().await?;
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-        let event = node_binding_event(&*node, ctx.keys(), now).await?;
-        crate::publish::send_event_first_ack(ctx.nostr_client(), &event, |_| {}).await
+        binding_step(own, ctx.nostr_client(), &*node, ctx.keys(), now).await
     };
-    match published.await {
-        Ok(()) => {
-            BINDING_PUBLISHED.store(true, Ordering::Relaxed);
-            tracing::info!("liquidity bonds: this instance's node binding is published");
-        }
-        Err::<(), MostroError>(e) => {
-            tracing::warn!("liquidity bonds: node binding not published yet ({e})");
-        }
+    if let Err::<(), MostroError>(e) = step.await {
+        tracing::warn!("liquidity bonds: node binding not published yet ({e})");
     }
 }
 
@@ -1011,6 +1280,8 @@ pub(crate) mod testing {
         payments: HashMap<String, PaymentState>,
         /// Every payment sent: (invoice, fee limit in msat).
         sent: Vec<(String, u64)>,
+        /// How long each hold invoice can be paid, in seconds.
+        expiries: HashMap<String, u32>,
         graph: HashMap<String, Vec<GraphChannel>>,
         /// Nodes the graph knows, with their public channels and capacity, set by a test.
         nodes: HashMap<String, (u32, u64)>,
@@ -1026,6 +1297,11 @@ pub(crate) mod testing {
     }
 
     static SHARED: LazyLock<Arc<MockNode>> = LazyLock::new(MockNode::new);
+
+    tokio::task_local! {
+        /// What runs in its scope is on an instance without bonds.
+        pub(crate) static BONDS_OFF: ();
+    }
 
     /// The node every handler-level test shares.
     pub(crate) fn shared() -> Arc<MockNode> {
@@ -1101,6 +1377,12 @@ pub(crate) mod testing {
             self.inner.lock().expect("node").sent.clone()
         }
 
+        /// How long a hold invoice can be paid, in seconds from when it was made.
+        pub(crate) fn expiry(&self, hash: &str) -> Option<u32> {
+            let inner = self.inner.lock().expect("node");
+            inner.expiries.get(hash).copied()
+        }
+
         /// An announced channel between two nodes, seen from both.
         pub(crate) fn announce(&self, a: &str, b: &str, capacity_sat: u64, outpoint: &str) {
             let mut inner = self.inner.lock().expect("node");
@@ -1135,6 +1417,9 @@ pub(crate) mod testing {
         }
 
         async fn sign_message(&self, msg: &[u8]) -> Result<String, BackendError> {
+            if self.inner.lock().expect("node").down {
+                return Err(down());
+            }
             Ok(sign_ln_message(msg, &self.key))
         }
 
@@ -1143,6 +1428,8 @@ pub(crate) mod testing {
             if inner.down {
                 return Err(down());
             }
+            let expiries = &mut inner.expiries;
+            expiries.insert(req.payment_hash.clone(), req.expiry_secs);
             inner
                 .holds
                 .insert(req.payment_hash.clone(), HoldState::Open);
@@ -1318,6 +1605,8 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{invoice, pool, MockNode};
     use super::*;
+    use nostr_sdk::local_relay::LocalRelay;
+    use nostr_sdk::prelude::Client;
 
     /// One fixed "now" for the whole run: the real time, because claim invoices are real ones.
     static START: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
@@ -1375,6 +1664,7 @@ mod tests {
                 payer_trade_pubkey: &trade,
                 amount_sat: BOND,
                 cltv_delta: 300,
+                expiry_secs: BOND_PAY_WINDOW_SECS,
                 description: "test bond",
             };
             request(&self.pool, &*self.node, &req, now())
@@ -1466,6 +1756,7 @@ mod tests {
             payer_trade_pubkey: &trade,
             amount_sat: BOND,
             cltv_delta: 300,
+            expiry_secs: BOND_PAY_WINDOW_SECS,
             description: "test bond",
         };
         assert!(request(&pool, &*node, &req, now()).await.is_err());
@@ -1965,5 +2256,539 @@ mod tests {
         assert_eq!(seen.statement.node_pubkey.to_string(), node.pubkey());
         assert_eq!(seen.statement.network, Network::Regtest);
         assert_eq!(seen.statement.action, BindingAction::Bind);
+    }
+
+    #[tokio::test]
+    async fn a_bond_invoice_can_be_paid_for_a_second_to_an_hour() {
+        let pool = pool().await;
+        let node = MockNode::new();
+        for (asked, given) in [
+            (0, 1),
+            (1, 1),
+            (1_800, 1_800),
+            (3_600, 3_600),
+            (u64::MAX, 3_600),
+        ] {
+            let order_id = Uuid::new_v4();
+            let req = Request {
+                kind: RING,
+                order_id,
+                payer_identity: &key(),
+                payer_trade_pubkey: &key(),
+                amount_sat: BOND,
+                cltv_delta: 300,
+                expiry_secs: asked,
+                description: "test bond",
+            };
+            request(&pool, &*node, &req, now()).await.unwrap();
+            let bonds = of_order(&pool, RING, order_id).await.unwrap();
+            assert_eq!(node.expiry(&bonds[0].payment_hash), Some(given), "{asked}");
+        }
+    }
+
+    // ---- the instance's node binding ---------------------------------------------------------
+
+    /// What `node` signs about `of`, as `by` publishes it.
+    async fn word(
+        node: &MockNode,
+        action: BindingAction,
+        network: Network,
+        (of, by): (&Keys, &Keys),
+        at: u64,
+    ) -> Event {
+        let node_pubkey = secp256k1::PublicKey::from_str(&node.pubkey()).unwrap();
+        let statement =
+            Statement::new(action, network, &of.public_key().to_hex(), node_pubkey, at).unwrap();
+        let node_signature = node
+            .sign_message(statement.text().as_bytes())
+            .await
+            .unwrap();
+        SignedStatement {
+            statement,
+            node_signature,
+        }
+        .to_event_builder()
+        .finalize(by)
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_nodes_newest_word_decides_what_becomes_of_our_binding() {
+        use BindingAction::{Bind, Revoke};
+        use Network::{Regtest, Signet};
+
+        let node = MockNode::new();
+        let (us, them) = (Keys::generate(), Keys::generate());
+        let t = now();
+        let says = |action, network, of: &Keys, at| {
+            let (node, of) = (node.clone(), of.clone());
+            async move {
+                // Published by a stranger where that is allowed: it counts all the same.
+                let by = match action {
+                    Bind => of.clone(),
+                    Revoke => Keys::generate(),
+                };
+                let event = word(&node, action, network, (&of, &by), at).await;
+                SignedStatement::from_event(&event).unwrap()
+            }
+        };
+        let ours = says(Bind, Regtest, &us, t).await;
+        let look = t + 600;
+        let decide = |held: &[&SignedStatement], at: u64| {
+            let held: Vec<_> = held.iter().map(|signed| (*signed).clone()).collect();
+            match after_look(Some(&held), &ours, t, at) {
+                AfterLook::Leave => ("leave", 0),
+                AfterLook::SendAgain => ("send again", 0),
+                AfterLook::Renew(newest) => ("renew", newest.statement.created_at),
+                AfterLook::Stop(newest) => ("stop", newest.statement.created_at),
+            }
+        };
+
+        // Nothing could be asked, or there is nothing there.
+        assert_eq!(after_look(None, &ours, t, look), AfterLook::Leave);
+        assert_eq!(decide(&[], look), ("send again", 0));
+
+        // Ours, or another one of our key.
+        let ours_later = says(Bind, Regtest, &us, t + 60).await;
+        let theirs_before = says(Bind, Regtest, &them, t - 60).await;
+        assert_eq!(decide(&[&ours], look), ("leave", 0));
+        assert_eq!(decide(&[&ours_later], look), ("leave", 0));
+        assert_eq!(decide(&[&theirs_before, &ours], look), ("leave", 0));
+        // Ours is the newest, and the relays do not show it: only an older one against us.
+        let elsewhere_before = says(Bind, Signet, &us, t - 60).await;
+        let ours_before = says(Bind, Regtest, &us, t - 90).await;
+        assert_eq!(decide(&[&theirs_before], look), ("send again", 0));
+        assert_eq!(decide(&[&elsewhere_before], look), ("send again", 0));
+        let both_before = [&ours_before, &theirs_before];
+        assert_eq!(decide(&both_before, look), ("send again", 0));
+        assert_eq!(decide(&[&ours_before], look), ("leave", 0));
+
+        // Another key, or another network.
+        let theirs = says(Bind, Regtest, &them, t + 90).await;
+        let elsewhere = says(Bind, Signet, &us, t + 90).await;
+        assert_eq!(decide(&[&ours, &theirs], look), ("renew", t + 90));
+        assert_eq!(decide(&[&theirs, &ours_later], look), ("renew", t + 90));
+        assert_eq!(decide(&[&elsewhere, &ours], look), ("renew", t + 90));
+        // Only once ours would be the newer one.
+        assert_eq!(decide(&[&theirs], t + 90), ("leave", 0));
+        assert_eq!(decide(&[&theirs], t + 91), ("renew", t + 90));
+        let ahead = says(Bind, Regtest, &them, look + 300).await;
+        assert_eq!(decide(&[&ours, &ahead], look), ("leave", 0));
+        assert_eq!(decide(&[&ours, &ahead], look + 600), ("renew", look + 300));
+        // One of the same second counts against us, in whatever order they come.
+        let theirs_too = says(Bind, Regtest, &them, t).await;
+        assert_eq!(decide(&[&ours, &theirs_too], look), ("renew", t));
+        assert_eq!(decide(&[&theirs_too, &ours], look), ("renew", t));
+
+        // A revocation since our first binding, of whichever key and whatever came after it.
+        let revoked = says(Revoke, Regtest, &us, t + 80).await;
+        let revoked_before = says(Revoke, Regtest, &us, t - 30).await;
+        let revoked_with_ours = says(Revoke, Regtest, &them, t).await;
+        assert_eq!(decide(&[&revoked], look), ("stop", t + 80));
+        assert_eq!(decide(&[&ours_later, &revoked], look), ("stop", t + 80));
+        assert_eq!(decide(&[&ours, &revoked_with_ours], look), ("stop", t));
+        assert_eq!(decide(&[&revoked_before, &ours], look), ("leave", 0));
+        assert_eq!(decide(&[&revoked, &theirs], look), ("stop", t + 80));
+        assert_eq!(decide(&[&theirs, &revoked], look), ("stop", t + 80));
+        // One from before this run was answered by starting it with bonds on.
+        assert_eq!(decide(&[&revoked_before], look), ("send again", 0));
+        assert_eq!(decide(&[&revoked_before, &theirs], look), ("renew", t + 90));
+        // Ours is a later one of this run, signed before the revocation could be read.
+        assert_eq!(
+            after_look(
+                Some(&[ours.clone(), revoked_before.clone()]),
+                &ours,
+                t - 60,
+                look
+            ),
+            AfterLook::Stop(&revoked_before)
+        );
+    }
+
+    async fn client_of(urls: &[nostr_sdk::prelude::RelayUrl]) -> Client {
+        let client = Client::default();
+        for url in urls {
+            client.add_relay(url.clone()).await.unwrap();
+        }
+        client.connect().and_wait(Duration::from_secs(5)).await;
+        client
+    }
+
+    /// A relay that gives at most a hundred events for one request.
+    async fn relay() -> LocalRelay {
+        let relay = LocalRelay::builder()
+            .max_filter_limit(100)
+            .default_filter_limit(100)
+            .build();
+        relay.run().await.unwrap();
+        relay
+    }
+
+    /// What the relays of `client` hold of the node's word, oldest first.
+    async fn said(client: &Client, node: &MockNode) -> Vec<Statement> {
+        let node = secp256k1::PublicKey::from_str(&node.pubkey()).unwrap();
+        let held = binding_statements(client, &node, now()).await;
+        let held = held.expect("the relay answers").into_iter();
+        let mut said: Vec<_> = held.map(|signed| signed.statement).collect();
+        said.sort_by_key(|says| says.created_at);
+        said
+    }
+
+    /// An instance's binding on a relay of its own, already published at `start`.
+    struct Bound {
+        relay: LocalRelay,
+        client: Client,
+        node: Arc<MockNode>,
+        keys: Keys,
+        own: OwnBinding,
+        start: u64,
+    }
+
+    impl Bound {
+        /// The same before its first pass.
+        async fn unpublished() -> Self {
+            let relay = relay().await;
+            Bound {
+                client: client_of(&[relay.url().await]).await,
+                relay,
+                node: MockNode::new(),
+                keys: Keys::generate(),
+                own: OwnBinding::default(),
+                start: now() - 86_400,
+            }
+        }
+
+        async fn new() -> Self {
+            let mut bound = Self::unpublished().await;
+            // The first one is tried again at every pass until it is out.
+            bound.node.set_down(true);
+            assert!(bound.step(0).await.is_err());
+            assert_eq!(bound.held().await, vec![]);
+            bound.node.set_down(false);
+            bound.start += 10;
+            bound.step(0).await.unwrap();
+            assert_eq!(bound.held().await, vec![bound.own_word(0)]);
+            bound
+        }
+
+        /// One pass of the scheduler, so many seconds after the start.
+        async fn step(&mut self, after: u64) -> Result<(), MostroError> {
+            let (node, now) = (self.node.clone(), self.start + after);
+            binding_step(&mut self.own, &self.client, &*node, &self.keys, now).await
+        }
+
+        /// Another program publishes something the node signed.
+        async fn publish(&self, action: BindingAction, (of, by): (&Keys, &Keys), after: i64) {
+            let at = self.start.strict_add_signed(after);
+            let event = word(&self.node, action, Network::Regtest, (of, by), at).await;
+            self.relay.add_event(event).await.unwrap();
+        }
+
+        /// A stranger publishes an event that names the node.
+        async fn publish_noise(&self, after: u64) {
+            use nostr_sdk::prelude::{EventBuilder, Kind, Tag, Timestamp};
+
+            let event = EventBuilder::new(Kind::Custom(KIND_NODE_BINDING), "")
+                .tag(Tag::identifier(self.node.pubkey()))
+                .custom_created_at(Timestamp::from(self.start + after))
+                .finalize(&Keys::generate())
+                .unwrap();
+            self.relay.add_event(event).await.unwrap();
+        }
+
+        /// The statements on the relay, oldest first: what, about which key, after how long.
+        async fn held(&self) -> Vec<(BindingAction, String, i64)> {
+            let after = |at: u64| at.checked_signed_diff(self.start).unwrap();
+            said(&self.client, &self.node)
+                .await
+                .into_iter()
+                .map(|says| (says.action, says.nostr_pubkey, after(says.created_at)))
+                .collect()
+        }
+
+        fn own_word(&self, after: i64) -> (BindingAction, String, i64) {
+            let key = self.keys.public_key().to_hex();
+            (BindingAction::Bind, key, after)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binding_that_lost_its_place_is_published_anew_at_the_next_look() {
+        let mut bound = Bound::new().await;
+        let other = Keys::generate();
+        let their_word = |after| (BindingAction::Bind, other.public_key().to_hex(), after);
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 60)
+            .await;
+
+        // Not before ten minutes have passed.
+        bound.step(70).await.unwrap();
+        bound.step(599).await.unwrap();
+        let before = vec![bound.own_word(0), their_word(60)];
+        assert_eq!(bound.held().await, before);
+        // A node that cannot sign now: nothing changes until the next look.
+        bound.node.set_down(true);
+        assert!(bound.step(600).await.is_err());
+        bound.node.set_down(false);
+        bound.step(610).await.unwrap();
+        bound.step(1_199).await.unwrap();
+        assert_eq!(bound.held().await, before);
+
+        // One new binding, dated then, and no more while it stands.
+        bound.step(1_200).await.unwrap();
+        let after = vec![their_word(60), bound.own_word(1_200)];
+        assert_eq!(bound.held().await, after);
+        for at in [1_210, 1_800, 2_400] {
+            bound.step(at).await.unwrap();
+        }
+        assert_eq!(bound.held().await, after);
+        // It is replaced once more, and put back once more.
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 2_500)
+            .await;
+        bound.step(3_000).await.unwrap();
+        let again = vec![their_word(2_500), bound.own_word(3_000)];
+        assert_eq!(bound.held().await, again);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_is_final_for_the_run() {
+        let mut bound = Bound::new().await;
+        let (other, stranger) = (Keys::generate(), Keys::generate());
+        let ours = bound.keys.clone();
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 60)
+            .await;
+        bound.step(600).await.unwrap();
+        assert!(bound.own.revoked);
+        let revoked = (BindingAction::Revoke, ours.public_key().to_hex(), 60);
+        assert_eq!(bound.held().await, vec![bound.own_word(0), revoked.clone()]);
+
+        // Not even when something came after it that would be answered otherwise.
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 700)
+            .await;
+        for at in [1_200, 1_800, 90_000] {
+            bound.step(at).await.unwrap();
+        }
+        let theirs = (BindingAction::Bind, other.public_key().to_hex(), 700);
+        assert_eq!(bound.held().await, vec![bound.own_word(0), revoked, theirs]);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_counts_whatever_was_published_after_it() {
+        let (other, stranger) = (Keys::generate(), Keys::generate());
+        let theirs = |after| (BindingAction::Bind, other.public_key().to_hex(), after);
+
+        // Another binding came after it, before we looked.
+        let mut bound = Bound::new().await;
+        let ours = bound.keys.clone();
+        let revoked = (BindingAction::Revoke, ours.public_key().to_hex(), 60);
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 60)
+            .await;
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 90)
+            .await;
+        for at in [600, 1_200] {
+            bound.step(at).await.unwrap();
+        }
+        assert!(bound.own.revoked);
+        let held = vec![bound.own_word(0), revoked, theirs(90)];
+        assert_eq!(bound.held().await, held);
+
+        // It reaches the relay only after we have answered another binding with a new one.
+        let mut bound = Bound::new().await;
+        let ours = bound.keys.clone();
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 60)
+            .await;
+        bound.step(600).await.unwrap();
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 300)
+            .await;
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 900)
+            .await;
+        for at in [1_200, 1_800] {
+            bound.step(at).await.unwrap();
+        }
+        assert!(bound.own.revoked);
+        let revoked = (BindingAction::Revoke, ours.public_key().to_hex(), 300);
+        let held = vec![revoked, bound.own_word(600), theirs(900)];
+        assert_eq!(bound.held().await, held);
+    }
+
+    #[tokio::test]
+    async fn a_binding_the_relays_lost_is_sent_again_unchanged() {
+        let mut bound = Bound::new().await;
+        let sent = bound.own.event.clone().unwrap();
+        // The relay comes back without what it held.
+        bound.relay = relay().await;
+        bound.client = client_of(&[bound.relay.url().await]).await;
+        bound.step(599).await.unwrap();
+        assert_eq!(bound.held().await, vec![]);
+        bound.step(600).await.unwrap();
+        assert_eq!(bound.held().await, vec![bound.own_word(0)]);
+
+        // It comes back with what the node said before ours.
+        bound.relay = relay().await;
+        bound.client = client_of(&[bound.relay.url().await]).await;
+        let other = Keys::generate();
+        bound
+            .publish(BindingAction::Bind, (&other, &other), -60)
+            .await;
+        bound.step(1_200).await.unwrap();
+        let theirs = (BindingAction::Bind, other.public_key().to_hex(), -60);
+        assert_eq!(bound.held().await, vec![theirs, bound.own_word(0)]);
+        assert_eq!(bound.own.event, Some(sent));
+    }
+
+    #[tokio::test]
+    async fn a_binding_that_has_not_gone_out_keeps_its_first_date() {
+        let stranger = Keys::generate();
+        // No relay takes it at first, and the node's owner revokes. It goes out at the next pass,
+        // or a look comes first.
+        for (next, went_out) in [(100, true), (600, false)] {
+            let mut bound = Bound::unpublished().await;
+            let ours = bound.keys.clone();
+            let online = std::mem::take(&mut bound.client);
+            assert!(bound.step(0).await.is_err());
+            bound
+                .publish(BindingAction::Revoke, (&ours, &stranger), 60)
+                .await;
+            bound.client = online;
+            bound.step(next).await.unwrap();
+            let revoked = (BindingAction::Revoke, ours.public_key().to_hex(), 60);
+            let mut held = vec![revoked];
+            if went_out {
+                held.insert(0, bound.own_word(0));
+            }
+            assert_eq!(bound.held().await, held);
+
+            // The revocation counts, and nothing goes out after it.
+            bound.step(next + 600).await.unwrap();
+            assert!(bound.own.revoked);
+            bound.step(next + 610).await.unwrap();
+            assert_eq!(bound.held().await, held);
+        }
+    }
+
+    #[tokio::test]
+    async fn strangers_events_do_not_hide_what_the_node_says() {
+        let mut bound = Bound::new().await;
+        let other = Keys::generate();
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 60)
+            .await;
+        // All newer than that, and more than the relay gives for one request.
+        for after in 100..350 {
+            bound.publish_noise(after).await;
+        }
+        bound.step(600).await.unwrap();
+        assert_eq!(bound.held().await.last(), Some(&bound.own_word(600)));
+
+        // When they cannot be read past, nothing is known, and nothing is sent.
+        for _ in 0..100 {
+            bound.publish_noise(700).await;
+        }
+        let node = secp256k1::PublicKey::from_str(&bound.node.pubkey()).unwrap();
+        let held = binding_statements(&bound.client, &node, now()).await;
+        assert_eq!(held, None);
+        let sent = bound.own.event.clone();
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 650)
+            .await;
+        bound.step(1_200).await.unwrap();
+        assert_eq!(bound.own.event, sent);
+    }
+
+    #[tokio::test]
+    async fn the_schedulers_call_publishes_the_binding_and_looks_after_it() {
+        use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+
+        let relay = relay().await;
+        let (us, them, node) = (Keys::generate(), Keys::generate(), testing::shared());
+        let ctx = TestContextBuilder::new()
+            .with_pool(Arc::new(pool().await))
+            .with_settings(test_settings())
+            .with_nostr_client(client_of(&[relay.url().await]).await)
+            .with_keys(us.clone())
+            .build();
+        let client = ctx.nostr_client();
+        let mut own = OwnBinding::default();
+
+        testing::BONDS_OFF
+            .scope((), publish_node_binding(&ctx, &mut own))
+            .await;
+        assert_eq!(said(client, &node).await, vec![], "no bonds, no binding");
+
+        publish_node_binding(&ctx, &mut own).await;
+        let ours = said(client, &node).await;
+        assert_eq!(ours.len(), 1);
+        assert_eq!(ours[0].nostr_pubkey, us.public_key().to_hex());
+
+        // Another key takes its place. The next pass goes on from the last one: no look is due.
+        let at = ours[0].created_at + 1;
+        let (bind, regtest) = (BindingAction::Bind, Network::Regtest);
+        let theirs = word(&node, bind, regtest, (&them, &them), at).await;
+        relay.add_event(theirs).await.unwrap();
+        while chrono::Utc::now().timestamp() <= at as i64 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        publish_node_binding(&ctx, &mut own).await;
+        let held = said(client, &node).await;
+        assert_eq!(held.len(), 2);
+        assert_eq!(held[0], ours[0]);
+
+        // Ten minutes later there is one.
+        own.looked_at -= BINDING_LOOK_EVERY_SECS;
+        publish_node_binding(&ctx, &mut own).await;
+        let newest = said(client, &node).await.pop().unwrap();
+        assert_eq!(newest.nostr_pubkey, us.public_key().to_hex());
+        assert!(newest.created_at > at);
+    }
+
+    #[tokio::test]
+    async fn relays_that_do_not_answer_are_not_empty_ones() {
+        use nostr_sdk::local_relay::{MockRelay, QueryPolicy, QueryPolicyResult};
+        use nostr_sdk::prelude::{Filter, RelayUrl};
+        use std::future::Future;
+        use std::net::SocketAddr;
+        use std::pin::Pin;
+
+        #[derive(Debug)]
+        struct NeverAnswers;
+        impl QueryPolicy for NeverAnswers {
+            fn admit_query<'a>(
+                &'a self,
+                _query: &'a mut Filter,
+                _addr: &'a SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = QueryPolicyResult> + Send + 'a>> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let node = secp256k1::PublicKey::from_str(&MockNode::new().pubkey()).unwrap();
+        let silent = LocalRelay::builder().query_policy(NeverAnswers).build();
+        silent.run().await.unwrap();
+        // Nothing listens on port 1.
+        let nobody = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
+        let client = client_of(&[silent.url().await, nobody]).await;
+        let asked = std::time::Instant::now();
+        assert_eq!(binding_statements(&client, &node, now()).await, None);
+        assert!(
+            asked.elapsed() < BINDING_LOOK_TIMEOUT,
+            "it does not wait on"
+        );
+
+        // One relay that answers is enough, and this one holds nothing.
+        let empty = MockRelay::run().await.unwrap();
+        client.add_relay(empty.url().await).await.unwrap();
+        client.connect().and_wait(Duration::from_secs(5)).await;
+        assert_eq!(
+            binding_statements(&client, &node, now()).await,
+            Some(vec![])
+        );
     }
 }

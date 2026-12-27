@@ -24,7 +24,8 @@
 //! - `success`: every channel was confirmed. `partial`: the window ended first.
 //! - `bonding` (rings with a bond only): every member has committed and was sent a hold invoice
 //!   on this instance's node for the bond. Nobody is told to open until every bond is locked. A
-//!   bond not paid within the hour cancels the ring, and the bonds already locked go back.
+//!   bond not paid in time cancels the ring, and the bonds already locked go back. The time is
+//!   an hour, and never past half of the window: the other half is for opening the channels.
 //!
 //! **Bonds.** When every channel is confirmed, every bond goes back. When the window ends first,
 //! each member's bond is decided on its own: it goes back if the member it opened to confirmed
@@ -866,7 +867,9 @@ async fn bonding_step_now(pool: &SqlitePool, id: Uuid) {
 /// 3. with all of them locked, the channels the graph already shows between each member and the
 ///    next are written down (they will not count as the opening), and the ring opens;
 /// 4. if the time to pay is over, or the node let a bond go, the ring is canceled and the bonds
-///    already locked go back. The time to pay is an hour, and never past the ring's window.
+///    already locked go back. The time to pay is an hour from the first bond, and never past
+///    half of the ring's window, so that the members have the other half to open in. The
+///    invoices cannot be paid any longer than that either.
 async fn bonding_step(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -890,7 +893,8 @@ async fn bonding_step(
         .map(|bond| u64::try_from(bond.created_at).unwrap_or(0))
         .min()
         .unwrap_or(now);
-    let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(window_end);
+    let halfway = window_end.saturating_sub(ring.terms.open_window_secs / 2);
+    let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(halfway);
     if now < pay_by {
         let description = format!("bipnip ring bond {}", &ring_id[..16]);
         for member in &members {
@@ -907,6 +911,7 @@ async fn bonding_step(
                 payer_trade_pubkey: &member.trade_pubkey,
                 amount_sat: ring.terms.bond_sat,
                 cltv_delta: bond_cltv_delta(window_end.saturating_sub(now)),
+                expiry_secs: pay_by.saturating_sub(now),
                 description: &description,
             };
             let invoice = liquidity_bond::request(pool, node, &request, now).await?;
@@ -1709,6 +1714,8 @@ mod tests {
         node: SecretKey,
         /// The bond this party asks for in a ring it creates.
         bond_sat: u64,
+        /// The time to open the channels in a ring it creates.
+        window_secs: u64,
     }
 
     impl Party {
@@ -1720,6 +1727,7 @@ mod tests {
                 trade: Keys::generate(),
                 node,
                 bond_sat: 0,
+                window_secs: 48 * 3_600,
             }
         }
 
@@ -1770,7 +1778,7 @@ mod tests {
                 capacity_sat: 2_000_000,
                 slots,
                 announce: true,
-                open_window_secs: 48 * 3_600,
+                open_window_secs: self.window_secs,
                 bond_sat: self.bond_sat,
                 expires_at: now() + 86_400,
                 seat: self.seat(),
@@ -2194,7 +2202,7 @@ mod tests {
             identity: Keys::generate(),
             trade: Keys::generate(),
             node: creator.node,
-            bond_sat: 0,
+            ..Party::new()
         };
         assert_eq!(
             refused(same_node.take(&ctx, id).await),
@@ -2799,6 +2807,97 @@ mod tests {
         );
     }
 
+    /// A party whose rings ask for a bond and leave so long to open the channels.
+    fn hurried(window_secs: u64) -> Party {
+        Party {
+            window_secs,
+            ..Party::bonded()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bond_can_be_paid_for_an_hour_and_never_past_half_of_the_window() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        for (window, payable) in [(3_600, 1_800), (7_200, 3_600), (48 * 3_600, 3_600)] {
+            let parties = [hurried(window), Party::new()];
+            let (id, ring, hashes) = bonding(&ctx, &parties).await;
+            // The invoices run out with the time to pay. The ring was filled a moment before
+            // they were made.
+            let since = now() - ring.created_at;
+            for hash in &hashes {
+                let expiry = u64::from(node.expiry(hash).unwrap());
+                assert!(expiry <= payable && expiry + since >= payable, "{window}");
+            }
+
+            // One bond is paid, the other is not.
+            node.pay(&hashes[0]);
+            bonds_pass(&ctx, ring.created_at + payable - 1).await;
+            assert_eq!(status(&ctx, id).await, BONDING, "{window}");
+            bonds_pass(&ctx, now() + payable).await;
+            assert_eq!(status(&ctx, id).await, CANCELED, "{window}");
+            for (party, hash) in parties.iter().zip(&hashes) {
+                assert_eq!(node.hold(hash), Some(HoldState::Canceled));
+                assert_eq!(party.count(Action::Canceled).await, 1);
+                assert_eq!(party.count(Action::RingOpen).await, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn bonds_locked_in_time_open_the_ring_a_pass_after_the_time_to_pay() {
+        let ctx = ctx().await;
+        let parties = [hurried(3_600), Party::new()];
+        let (id, ring, hashes) = bonding(&ctx, &parties).await;
+        for hash in &hashes {
+            testing::shared().pay(hash);
+        }
+        bonds_pass(&ctx, ring.created_at + 1_800 + 10).await;
+        assert_eq!(status(&ctx, id).await, OPEN);
+        for party in &parties {
+            assert_eq!(party.count(Action::RingOpen).await, 1);
+            assert_eq!(party.count(Action::Canceled).await, 0);
+        }
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::LOCKED; 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ring_brought_to_its_bonds_after_half_of_its_window_is_canceled_without_an_invoice() {
+        let ctx = ctx().await;
+        // The last commit came a second before half of the window was over: a second to pay.
+        let parties = [hurried(3_600), Party::new()];
+        let (id, ring) = filled(&ctx, &parties).await;
+        assert!(advance(ctx.pool(), id, &[COMMITTING], BONDING)
+            .await
+            .unwrap());
+        bonds_pass(&ctx, ring.created_at + 1_799).await;
+        assert_eq!(status(&ctx, id).await, BONDING);
+        for party in &parties {
+            let hash = bond_hash(party).await;
+            assert_eq!(testing::shared().expiry(&hash), Some(1));
+        }
+
+        // It came when half was over: nobody is asked to pay.
+        let parties = [hurried(3_600), Party::new()];
+        let (id, ring) = filled(&ctx, &parties).await;
+        assert!(advance(ctx.pool(), id, &[COMMITTING], BONDING)
+            .await
+            .unwrap());
+        bonds_pass(&ctx, ring.created_at + 1_800).await;
+        assert_eq!(status(&ctx, id).await, CANCELED);
+        for party in &parties {
+            assert_eq!(party.count(Action::RingBondInvoice).await, 0);
+            assert_eq!(party.count(Action::Canceled).await, 1);
+        }
+        let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
+            .await
+            .unwrap();
+        assert!(bonds.is_empty());
+    }
+
     #[tokio::test]
     async fn when_the_window_ends_a_missing_channel_costs_its_opener_the_bond() {
         let ctx = ctx().await;
@@ -3288,7 +3387,7 @@ mod tests {
             trade: Keys::generate(),
             identity: member.identity.clone(),
             node: member.node,
-            bond_sat: 0,
+            ..Party::new()
         };
         assert_eq!(
             refused(other_run.take(&ctx, id).await),
