@@ -3603,7 +3603,10 @@ mod tests {
             commit_hash: "test".to_string(),
             node_alias: "test-node".to_string(),
             chains: vec!["bitcoin".to_string()],
-            networks: vec!["regtest".to_string()],
+            // The chain of the invoices in all other tests: the first test to set this sets it
+            // for all of them.
+            // Drop-when: 2027-03-01 (review: do upstream's tests agree on one chain?)
+            networks: vec!["mainnet".to_string()],
             uris: vec![],
         });
         // job_update_bitcoin_prices consults the global price manager; the
