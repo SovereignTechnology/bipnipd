@@ -43,7 +43,7 @@ use mostro_core::bond::{payout_sat, routing_reserve_sat, BOND_CLAIM_WINDOW_SECS}
 use mostro_core::node_binding::{Action as BindingAction, Network, SignedStatement, Statement};
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::{Event, FinalizeEvent, Keys};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -674,9 +674,10 @@ async fn finish_release(
 
 /// Takes a locked bond and records who it is owed to: the row first, then the node settles the
 /// hold invoice. Returns true only once the node has settled it. Returns false, and changes
-/// nothing, for a bond that is not `locked`. Also false if the payment had already gone back
-/// (the bond ends as `released`), and if the node has not confirmed the settle: the housekeeping
-/// pass repeats it, and the row then says how it ended.
+/// nothing, for a bond that is not `locked`, and for a ring's bond when the ring is over or the
+/// payer's channel was confirmed since the verdict. Also false if the payment had already gone
+/// back (the bond ends as `released`), and if the node has not confirmed the settle: the
+/// housekeeping pass repeats it, and the row then says how it ended.
 pub async fn slash(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -687,7 +688,12 @@ pub async fn slash(
 ) -> Result<bool, MostroError> {
     let moved = sqlx::query(
         "UPDATE liquidity_bonds SET state = ?, node_done = 0, recipient_identity = ?, \
-         recipient_trade_pubkey = ?, slashed_at = ? WHERE id = ? AND state = ?",
+         recipient_trade_pubkey = ?, slashed_at = ? WHERE id = ? AND state = ? \
+         AND NOT EXISTS (SELECT 1 FROM ring_offers r WHERE r.id = liquidity_bonds.order_id \
+         AND r.status != 'open') \
+         AND NOT EXISTS (SELECT 1 FROM ring_members m \
+         WHERE m.ring_offer_id = liquidity_bonds.order_id \
+         AND m.identity = liquidity_bonds.payer_identity AND m.edge_verified = 1)",
     )
     .bind(SLASHED)
     .bind(recipient_identity)
@@ -947,9 +953,9 @@ pub async fn housekeeping(
 }
 
 /// Starts the claim window of an order's taken bonds again, at `now`. For an order that has
-/// refused every claim until now.
+/// refused every claim until now: in the transaction that ends that.
 pub async fn restart_claim_window(
-    pool: &SqlitePool,
+    tx: &mut SqliteConnection,
     kind: &str,
     order_id: Uuid,
     now: u64,
@@ -961,7 +967,7 @@ pub async fn restart_claim_window(
     .bind(kind)
     .bind(order_id.to_string())
     .bind(SLASHED)
-    .execute(pool)
+    .execute(tx)
     .await
     .map_err(db_err)?;
     Ok(())

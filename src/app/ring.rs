@@ -1188,9 +1188,14 @@ async fn ring_edge_verified_action(
     if !reported {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
+    // Not once the verdict has taken the opener's bond: the ring then ends without this channel.
     let confirmed = sqlx::query(
         "UPDATE ring_members SET edge_verified = 1 \
-         WHERE ring_offer_id = ? AND identity = ? AND edge_verified = 0",
+         WHERE ring_offer_id = ? AND identity = ? AND edge_verified = 0 \
+         AND NOT EXISTS (SELECT 1 FROM liquidity_bonds b WHERE b.kind = 'ring' \
+         AND b.order_id = ring_members.ring_offer_id \
+         AND b.payer_identity = ring_members.identity \
+         AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited'))",
     )
     .bind(id.to_string())
     .bind(&opener.identity)
@@ -1210,8 +1215,7 @@ async fn ring_edge_verified_action(
     .await?;
 
     let all = members_of(pool, id).await?.iter().all(|m| m.edge_verified);
-    if all {
-        close(pool, id, SUCCESS, now()).await?;
+    if all && close(pool, id, SUCCESS, now()).await? {
         // Every channel is there: every bond goes back.
         release_bonds_now(pool, id).await;
         sync_order_event(ctx, id).await;
@@ -1220,15 +1224,30 @@ async fn ring_edge_verified_action(
 }
 
 /// Ends a ring that has a roster as `to` (`success` or `partial`) and tells every member which
-/// channels were confirmed and whose bond was taken. Does nothing if the ring was already over.
-/// The bonds themselves are decided before this is called ([`judge`]); this only reports them.
+/// channels were confirmed and whose bond was taken. Does nothing if the ring was already over,
+/// and never ends a ring with a taken bond as a success: nobody could claim it. The bonds
+/// themselves are decided before this is called ([`judge`]); this only reports them.
 async fn close(pool: &SqlitePool, id: Uuid, to: &str, now: u64) -> Result<bool, MostroError> {
-    // Members can claim once the ring is closed. The window starts before the status changes: a
-    // stop in between must not leave a closed ring with a window that is over.
-    liquidity_bond::restart_claim_window(pool, RING, id, now).await?;
-    if !advance(pool, id, &[OPEN, COMMITTING], to).await? {
+    // Members can claim once the ring is closed: the status changes together with the start of
+    // the window, or neither does.
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    let closed = sqlx::query(
+        "UPDATE ring_offers SET status = ?1 WHERE id = ?2 AND status IN ('open', 'committing') \
+         AND (?1 != 'success' OR NOT EXISTS (SELECT 1 FROM liquidity_bonds b \
+         WHERE b.kind = 'ring' AND b.order_id = ring_offers.id \
+         AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited')))",
+    )
+    .bind(to)
+    .bind(id.to_string())
+    .execute(&mut *tx)
+    .await
+    .map_err(db_err)?;
+    if closed.rows_affected() != 1 {
         return Ok(false);
     }
+    liquidity_bond::restart_claim_window(&mut tx, RING, id, now).await?;
+    tx.commit().await.map_err(db_err)?;
+
     let row = offer_by_id(pool, id)
         .await?
         .ok_or_else(|| broken("a ring vanished while closing"))?;
@@ -1584,6 +1603,9 @@ where
 /// 3. a bond still held on a ring that is over is let go (a safety net: it errs towards the
 ///    member that paid);
 /// 4. node calls still owed and payouts are moved on (`liquidity_bond::housekeeping`).
+///
+/// A ring that cannot be brought forward does not hold up the others, nor step 4, which another
+/// ring may need to close. The error is returned at the end.
 async fn bond_pass(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -1597,8 +1619,15 @@ async fn bond_pass(
         now as i64,
     )
     .await?;
+    let mut outcome = Ok(());
+    let mut go_on = |id: Uuid, step: Result<(), MostroError>| {
+        if let Err(e) = step {
+            tracing::warn!("ring {id}: bonds not brought forward ({e}); the next pass retries");
+            outcome = Err(e);
+        }
+    };
     for id in bonding {
-        bonding_step(pool, node, id, now).await?;
+        go_on(id, bonding_step(pool, node, id, now).await);
     }
 
     let overdue = ids(
@@ -1631,10 +1660,7 @@ async fn bond_pass(
                 continue;
             }
         }
-        judge(pool, node, id, now).await?;
-        if bonds_decided(pool, id).await? {
-            close(pool, id, PARTIAL, now).await?;
-        }
+        go_on(id, judge_and_close(pool, node, id, now).await);
     }
 
     let rows = sqlx::query(
@@ -1652,7 +1678,23 @@ async fn bond_pass(
         }
     }
 
-    liquidity_bond::housekeeping(pool, node, now).await
+    liquidity_bond::housekeeping(pool, node, now)
+        .await
+        .and(outcome)
+}
+
+/// Decides the bonds of a ring whose window has ended, and closes it if they are all settled.
+async fn judge_and_close(
+    pool: &SqlitePool,
+    node: &dyn LightningBackend,
+    id: Uuid,
+    now: u64,
+) -> Result<(), MostroError> {
+    judge(pool, node, id, now).await?;
+    if bonds_decided(pool, id).await? {
+        close(pool, id, PARTIAL, now).await?;
+    }
+    Ok(())
 }
 
 /// True when [`bond_pass`] has something to do, so an instance without bonds never connects to
@@ -1688,7 +1730,7 @@ pub async fn bond_pass_now(ctx: &AppContext) {
         bond_pass(pool, &*node, now()).await
     };
     if let Err::<(), MostroError>(e) = pass.await {
-        tracing::warn!("ring bonds: pass ended early ({e}); the next one continues");
+        tracing::warn!("ring bonds: pass not completed ({e}); the next one continues");
     }
 }
 
