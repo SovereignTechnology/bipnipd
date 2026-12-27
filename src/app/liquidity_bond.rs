@@ -1951,6 +1951,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_claim_window_starts_once_the_node_has_settled_the_bond() {
+        let case = Case::new().await;
+        let bond = case.lock().await;
+        case.node.set_down(true);
+        slash(
+            &case.pool,
+            &*case.node,
+            bond.id,
+            &case.recipient,
+            &key(),
+            now(),
+        )
+        .await
+        .unwrap();
+        case.node.set_down(false);
+        // Nobody could claim it before this pass.
+        let settled = now() + BOND_CLAIM_WINDOW_SECS + 1;
+        case.pass(settled).await;
+        assert_eq!(case.state().await, (SLASHED.to_string(), true));
+        case.pass(settled + BOND_CLAIM_WINDOW_SECS - 1).await;
+        assert_eq!(case.state().await.0, SLASHED);
+        case.pass(settled + BOND_CLAIM_WINDOW_SECS).await;
+        assert_eq!(case.state().await.0, FORFEITED);
+    }
+
+    #[tokio::test]
     async fn the_graph_snapshot_is_written_once_and_only_matching_channels_count() {
         let case = Case::new().await;
         let bond = case.lock().await;

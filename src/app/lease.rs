@@ -3225,6 +3225,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_outcome_is_kept_when_the_seller_claims_before_it_is_told() {
+        let ctx = ctx().await;
+        let (seller, buyer) = (Party::new(), Party::new());
+        let (id, contract, _) = bonded_opened(&ctx, &seller, &buyer).await;
+        let at = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
+        let unsure = testing::MockNode::new();
+        unsure.announce(&node_of(&seller), &node_of(&buyer), 2_000_000, &reported());
+        unsure.set_settle_unanswered(true);
+        bond_pass(ctx.pool(), &*unsure, at).await.unwrap();
+
+        // The node settles it, and the seller's invoice is there before the next pass.
+        liquidity_bond::housekeeping(ctx.pool(), &*testing::shared(), at)
+            .await
+            .unwrap();
+        let (claim, _) = testing::invoice(payout_sat(BOND) * 1_000, 3_600);
+        seller
+            .send(
+                &ctx,
+                Some(id),
+                Action::LeaseBondClaim,
+                claim_of(&contract, &claim),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bond_state(&ctx, id).await, liquidity_bond::CLAIMED);
+
+        pass_at(&ctx, at).await;
+        let outcome = outcome_of(&ctx, &contract).await;
+        assert_eq!(outcome.as_deref(), Some("slashed"));
+        // It has claimed already: nothing to ask it for.
+        assert_eq!(count(&seller, Action::LeaseBondClaim).await, 0);
+    }
+
+    #[tokio::test]
     async fn a_sellers_word_alone_never_takes_the_buyers_bond() {
         let ctx = ctx().await;
         let node = testing::shared();

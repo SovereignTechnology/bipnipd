@@ -1708,7 +1708,7 @@ mod tests {
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::app::liquidity_bond::testing::{self, MockNode};
     use bipnip_ln::HoldState;
-    use mostro_core::bond::{payout_sat, routing_reserve_sat};
+    use mostro_core::bond::{payout_sat, routing_reserve_sat, BOND_CLAIM_WINDOW_SECS};
     use mostro_core::node_binding::{
         sign_ln_message, Action as BindingAction, Network, SignedStatement, Statement,
     };
@@ -3102,6 +3102,69 @@ mod tests {
             assert_eq!(closed.owed_a_bond(&ring, 0), settled);
             assert_eq!(outcome_of(&ctx, &ring, b).await, "missing");
         }
+    }
+
+    #[tokio::test]
+    async fn a_member_has_seven_days_from_the_close_of_the_ring_to_claim_a_bond() {
+        let ctx = ctx().await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+        let end = ring.window_ends_at();
+
+        // Nobody opened a channel. The node settles a's bond at once, and does not answer for b's.
+        let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
+            .await
+            .unwrap();
+        let first = bonds
+            .iter()
+            .find(|bond| bond.payer_identity == a.identity.public_key().to_hex())
+            .unwrap();
+        let settled = liquidity_bond::slash(
+            ctx.pool(),
+            &*testing::shared(),
+            first.id,
+            &b.identity.public_key().to_hex(),
+            &b.trade.public_key().to_hex(),
+            end,
+        )
+        .await
+        .unwrap();
+        assert!(settled);
+        let unsure = MockNode::new();
+        unsure.set_settle_unanswered(true);
+        bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+        assert_eq!(status(&ctx, id).await, OPEN);
+
+        // The ring stays open for longer than a claim may take: b could not claim until now.
+        let late = end + BOND_CLAIM_WINDOW_SECS + 1;
+        bond_pass(ctx.pool(), &*unsure, late).await.unwrap();
+        assert_eq!(status(&ctx, id).await, OPEN);
+        let taken = vec![liquidity_bond::SLASHED; 2];
+        assert_eq!(bond_states(&ctx, id, &parties, &ring).await, taken);
+
+        // The node answers, the ring closes, and the seven days start.
+        bonds_pass(&ctx, late).await;
+        pass_at(&ctx, late).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        bonds_pass(&ctx, late + BOND_CLAIM_WINDOW_SECS - 1).await;
+        assert_eq!(bond_states(&ctx, id, &parties, &ring).await, taken);
+        let (invoice, _) = testing::invoice(payout_sat(BOND) * 1_000, 3_600);
+        report(
+            &ctx,
+            id,
+            b,
+            Action::RingBondClaim,
+            claim_with(ring.id(), &invoice).unwrap(),
+        )
+        .await;
+        liquidity_bond::forfeit_unclaimed(ctx.pool(), late + BOND_CLAIM_WINDOW_SECS)
+            .await
+            .unwrap();
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::CLAIMED, liquidity_bond::FORFEITED]
+        );
     }
 
     #[tokio::test]
