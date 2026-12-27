@@ -609,9 +609,20 @@ refund the payers at expiry. Two kinds need a look before that start:
   already did, and if so set the row to `paid`.
 - `slashed` with `node_done = 0`: the old node may have collected the bond
   without the daemon hearing of it. Ask the payer whether the payment went
-  through. If it did, set `node_done = 1` and `slashed_at` to the present Unix
-  time, which starts the seven days to claim it: the recipient is then told,
-  and the new node pays the claim. If it did not, leave the row.
+  through; once its timeout has passed, the payer's node always knows. If it
+  did, set `node_done = 1` and `slashed_at` to the present Unix time, which
+  starts the seven days to claim it, and the new node pays the claim. If it did
+  not, leave the row.
+  If you cannot find out, or doubt the answer, write down the row's `id` and
+  leave it. It ends as `released`, and nobody can claim it, but it keeps its
+  recipient. Should it turn out later that the old node had the payment, stop
+  the daemon, set `state = 'slashed'`, `node_done = 1` and `slashed_at` as
+  above, and start it again.
+
+The daemon tells the seller of a lease that such a bond can be claimed, and the
+members of a ring when it closes. It tells nobody about a ring that was closed
+before (`ring_offers.status = 'partial'`): tell the recipient yourself, as in
+step 4.
 
 A daemon‑side `ForceCloseOrder` RPC that updates the row without a node call
 would make step 3 safer. It is deliberately **not** part of this spec; it can
