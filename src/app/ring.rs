@@ -1211,7 +1211,7 @@ async fn ring_edge_verified_action(
 
     let all = members_of(pool, id).await?.iter().all(|m| m.edge_verified);
     if all {
-        close(pool, id, SUCCESS).await?;
+        close(pool, id, SUCCESS, now()).await?;
         // Every channel is there: every bond goes back.
         release_bonds_now(pool, id).await;
         sync_order_event(ctx, id).await;
@@ -1222,7 +1222,10 @@ async fn ring_edge_verified_action(
 /// Ends a ring that has a roster as `to` (`success` or `partial`) and tells every member which
 /// channels were confirmed and whose bond was taken. Does nothing if the ring was already over.
 /// The bonds themselves are decided before this is called ([`judge`]); this only reports them.
-async fn close(pool: &SqlitePool, id: Uuid, to: &str) -> Result<bool, MostroError> {
+async fn close(pool: &SqlitePool, id: Uuid, to: &str, now: u64) -> Result<bool, MostroError> {
+    // Members can claim once the ring is closed. The window starts before the status changes: a
+    // stop in between must not leave a closed ring with a window that is over.
+    liquidity_bond::restart_claim_window(pool, RING, id, now).await?;
     if !advance(pool, id, &[OPEN, COMMITTING], to).await? {
         return Ok(false);
     }
@@ -1252,7 +1255,6 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str) -> Result<bool, MostroErro
     // confirmed it or the bond was given back, missing otherwise. A bond with a recipient was
     // to be taken: the channel was missing, even if the payment had gone back by then.
     if ring.terms.announce {
-        let now = now();
         for (place, member) in members.iter().enumerate() {
             let next = &members[(place + 1) % members.len()];
             let bond = bonds
@@ -1547,7 +1549,7 @@ where
     .await?;
     for id in overdue {
         if bonds_decided(pool, id).await? {
-            close(pool, id, PARTIAL).await?;
+            close(pool, id, PARTIAL, now).await?;
         }
     }
 
@@ -1631,7 +1633,7 @@ async fn bond_pass(
         }
         judge(pool, node, id, now).await?;
         if bonds_decided(pool, id).await? {
-            close(pool, id, PARTIAL).await?;
+            close(pool, id, PARTIAL, now).await?;
         }
     }
 

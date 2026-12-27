@@ -737,11 +737,14 @@ async fn release_bond_now(pool: &SqlitePool, id: Uuid) {
 
 /// Tells the seller of every lease whose bond the node has settled that it is owed, once, and
 /// keeps this instance's account of it, which marks the seller as told. Goes by the rows: the
-/// node may confirm a settle on a later pass, or after a restart.
+/// node may confirm a settle on a later pass, or after a restart. A seller that has sent its
+/// invoice by then is not asked for one.
 async fn tell_taken(pool: &SqlitePool, now: u64) -> Result<(), MostroError> {
     let rows = sqlx::query(
-        "SELECT b.order_id AS id FROM liquidity_bonds b JOIN leases l ON l.offer_id = b.order_id \
-         WHERE b.kind = 'lease' AND b.state = 'slashed' AND b.node_done = 1 \
+        "SELECT b.order_id AS id, b.state AS state \
+         FROM liquidity_bonds b JOIN leases l ON l.offer_id = b.order_id \
+         WHERE b.kind = 'lease' AND b.node_done = 1 \
+         AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited') \
          AND NOT EXISTS (SELECT 1 FROM liquidity_outcomes o WHERE o.subject = l.lease_id)",
     )
     .fetch_all(pool)
@@ -749,6 +752,8 @@ async fn tell_taken(pool: &SqlitePool, now: u64) -> Result<(), MostroError> {
     .map_err(db_err)?;
     for row in rows {
         let id: String = row.try_get("id").map_err(db_err)?;
+        let unclaimed =
+            row.try_get::<String, _>("state").map_err(db_err)? == liquidity_bond::SLASHED;
         let Ok(id) = Uuid::parse_str(&id) else {
             continue;
         };
@@ -768,9 +773,11 @@ async fn tell_taken(pool: &SqlitePool, now: u64) -> Result<(), MostroError> {
             outpoint: None,
         };
         liquidity_outcome::queue(pool, &decided, now).await?;
-        // Tell the seller it is owed; it answers with an invoice.
-        let seller = stored_key(&row.seller_trade_pubkey)?;
-        enqueue_order_msg(None, Some(id), Action::LeaseBondClaim, None, seller, None).await;
+        if unclaimed {
+            // Tell the seller it is owed; it answers with an invoice.
+            let seller = stored_key(&row.seller_trade_pubkey)?;
+            enqueue_order_msg(None, Some(id), Action::LeaseBondClaim, None, seller, None).await;
+        }
     }
     Ok(())
 }

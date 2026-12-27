@@ -9,6 +9,8 @@
 //! - it did not: the invoice is settled (`slashed`) and the amount, less a routing reserve, is
 //!   paid on to the member that was let down, against an invoice that member sends (`claimed`,
 //!   then `paid`). A bond nobody claims within seven days stays with the instance (`forfeited`).
+//!   The seven days start once that member can claim it: the node has settled the bond, and a
+//!   ring has closed.
 //!
 //! ```text
 //! requested -> locked -> released
@@ -702,17 +704,18 @@ pub async fn slash(
     let bond = by_id(pool, id)
         .await?
         .ok_or_else(|| broken("a bond vanished while it was taken"))?;
-    finish_slash(pool, node, &bond).await
+    finish_slash(pool, node, &bond, now).await
 }
 
 /// The node half of taking a bond: settle the hold invoice, then mark the row done. If the
 /// locked payment already ran into its timeout there is nothing to settle: the money is back
 /// with the payer, so the bond ends as `released` and nobody is owed anything. Returns true when
-/// the node has settled it.
+/// the node has settled it: it can be claimed from then on, so its claim window starts at `now`.
 async fn finish_slash(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
     bond: &Bond,
+    now: u64,
 ) -> Result<bool, MostroError> {
     // bipnip: sealed at rest (src/sealed.rs).
     let preimage = crate::sealed::open(&format!("liquidity_bonds/{}", bond.id), &bond.preimage)?;
@@ -734,10 +737,11 @@ async fn finish_slash(
     };
     tracing::info!("liquidity bond {}: {what}", bond.id);
     sqlx::query(
-        "UPDATE liquidity_bonds SET state = ?, node_done = 1 \
+        "UPDATE liquidity_bonds SET state = ?, node_done = 1, slashed_at = ? \
          WHERE id = ? AND state = ? AND node_done = 0",
     )
     .bind(to)
+    .bind(now as i64)
     .bind(bond.id.to_string())
     .bind(SLASHED)
     .execute(pool)
@@ -933,7 +937,7 @@ pub async fn housekeeping(
         if bond.state == RELEASED {
             finish_release(pool, node, &bond).await?;
         } else {
-            finish_slash(pool, node, &bond).await?;
+            finish_slash(pool, node, &bond, now).await?;
         }
     }
     for bond in being_paid_out(pool).await? {
@@ -942,11 +946,35 @@ pub async fn housekeeping(
     forfeit_unclaimed(pool, now).await
 }
 
-/// Forfeits taken bonds whose claim window has passed. Needs no node.
+/// Starts the claim window of an order's taken bonds again, at `now`. For an order that has
+/// refused every claim until now.
+pub async fn restart_claim_window(
+    pool: &SqlitePool,
+    kind: &str,
+    order_id: Uuid,
+    now: u64,
+) -> Result<(), MostroError> {
+    sqlx::query(
+        "UPDATE liquidity_bonds SET slashed_at = ? WHERE kind = ? AND order_id = ? AND state = ?",
+    )
+    .bind(now as i64)
+    .bind(kind)
+    .bind(order_id.to_string())
+    .bind(SLASHED)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Forfeits taken bonds whose claim window has passed. Needs no node. The bonds of a ring that
+/// has not closed stay: nobody can claim them yet.
 pub async fn forfeit_unclaimed(pool: &SqlitePool, now: u64) -> Result<(), MostroError> {
     sqlx::query(
         "UPDATE liquidity_bonds SET state = ? \
-         WHERE state = ? AND node_done = 1 AND slashed_at + ? <= ?",
+         WHERE state = ? AND node_done = 1 AND slashed_at + ? <= ? \
+         AND NOT EXISTS (SELECT 1 FROM ring_offers r WHERE r.id = liquidity_bonds.order_id \
+         AND r.status IN ('committing', 'open'))",
     )
     .bind(FORFEITED)
     .bind(SLASHED)
