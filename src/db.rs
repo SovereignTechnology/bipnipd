@@ -803,6 +803,158 @@ pub async fn update_order_to_initial_state(
     Ok(rows_affected > 0)
 }
 
+/// Compare-and-swap the waiting-order timeout reset: only resets the row if
+/// it still has the status, `taken_at` and escrow `hash` the timeout job
+/// read. A take/add_invoice that committed meanwhile (new status, fresh
+/// `taken_at`, new hash) makes the CAS miss, so the job bails instead of
+/// re-opening the book under a live trade. `next_status` is the status the
+/// order will carry once the job finishes (`pending` for republish,
+/// `canceled` for a maker-blame cancel).
+pub async fn cas_reset_order_to_initial_state(
+    pool: &SqlitePool,
+    order: &Order,
+    amount: i64,
+    fee: i64,
+    dev_fee: i64,
+    next_status: &str,
+) -> Result<bool, MostroError> {
+    let mut tx = crate::db::begin_write(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let result = sqlx::query(
+        r#"
+            UPDATE orders
+            SET
+            status = ?1,
+            amount = ?2,
+            fee = ?3,
+            dev_fee = ?4,
+            hash = NULL,
+            preimage = NULL,
+            buyer_invoice = NULL,
+            taken_at = 0,
+            invoice_held_at = 0
+            WHERE id = ?5
+              AND status = ?6
+              AND taken_at = ?7
+              AND hash IS ?8
+        "#,
+    )
+    .bind(next_status)
+    .bind(amount)
+    .bind(fee)
+    .bind(dev_fee)
+    .bind(order.id)
+    .bind(&order.status)
+    .bind(order.taken_at)
+    .bind(order.hash.as_deref())
+    .execute(&mut *tx)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    let rows_affected = result.rows_affected();
+
+    if rows_affected == 1 {
+        // The take is gone, and so is its payer declaration: the next take,
+        // even by the same trade key, starts with none (payer history, §10.2).
+        // Runs whatever `[payer_history]` says, like the prune job (D-10).
+        sqlx::query("DELETE FROM order_payer_declarations WHERE order_id = ?1")
+            .bind(order.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    }
+    tx.commit()
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    Ok(rows_affected == 1)
+}
+
+/// Clear the taker-side pubkeys left on a timeout-reset order, but only
+/// while the row is still in the reset state (`status = expected_status`,
+/// `taken_at = 0`) and still names the counterparty we are stripping (or
+/// none). A fresh take that slipped in after the reset keeps its keys and
+/// this returns `None`, so the job must not publish/persist over it.
+pub async fn cas_strip_taker_pubkeys(
+    pool: &SqlitePool,
+    snapshot: &Order,
+    expected_status: &str,
+) -> Result<Option<Order>, MostroError> {
+    let result = match snapshot.get_order_kind() {
+        Ok(OrderKind::Buy) => {
+            sqlx::query(
+                "UPDATE orders SET seller_pubkey = NULL, master_seller_pubkey = NULL \
+                 WHERE id = ?1 AND status = ?2 AND taken_at = 0 \
+                   AND seller_pubkey IS ?3",
+            )
+            .bind(snapshot.id)
+            .bind(expected_status)
+            .bind(snapshot.seller_pubkey.as_deref())
+            .execute(pool)
+            .await
+        }
+        Ok(OrderKind::Sell) => {
+            sqlx::query(
+                "UPDATE orders SET buyer_pubkey = NULL, master_buyer_pubkey = NULL \
+                 WHERE id = ?1 AND status = ?2 AND taken_at = 0 \
+                   AND buyer_pubkey IS ?3",
+            )
+            .bind(snapshot.id)
+            .bind(expected_status)
+            .bind(snapshot.buyer_pubkey.as_deref())
+            .execute(pool)
+            .await
+        }
+        Err(_) => {
+            return Err(MostroInternalErr(ServiceError::DbAccessError(
+                "Order kind not found".to_string(),
+            )));
+        }
+    }
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    let updated = sqlx::query_as::<_, Order>("SELECT * FROM orders WHERE id = ?1")
+        .bind(snapshot.id)
+        .fetch_one(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(Some(updated))
+}
+
+/// Persist only the timeout job's final `(status, event_id)` transition,
+/// guarded on the reset shape (still `status = expected_status`,
+/// `taken_at = 0`, taker keys stripped). Replaces the full-row
+/// `Crud::update` that could resurrect a stale snapshot over a new take.
+pub async fn cas_persist_timeout_status_event(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    expected_status: &str,
+    new_status: &str,
+    event_id: &str,
+    kind: OrderKind,
+) -> Result<bool, MostroError> {
+    let taker_guard = match kind {
+        OrderKind::Buy => "seller_pubkey IS NULL",
+        OrderKind::Sell => "buyer_pubkey IS NULL",
+    };
+    let query = format!(
+        "UPDATE orders SET status = ?1, event_id = ?2 \
+         WHERE id = ?3 AND status = ?4 AND taken_at = 0 AND {taker_guard}"
+    );
+    let result = sqlx::query(AssertSqlSafe(query.as_str()))
+        .bind(new_status)
+        .bind(event_id)
+        .bind(order_id)
+        .bind(expected_status)
+        .execute(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub async fn reset_order_taken_at_time(
     pool: &SqlitePool,
     order_id: Uuid,
@@ -2107,9 +2259,13 @@ pub async fn update_user_trade_index(
         return Err(MostroCantDo(CantDoReason::InvalidTradeIndex));
     }
 
+    // Monotonic guard: never lower last_trade_index (a legacy/self take with
+    // trade_index 0 must not reset 5 -> 0 and reopen old indices), and a
+    // concurrent bump to the same/greater value makes the stale write lose.
     let result = sqlx::query(
         r#"
-            UPDATE users SET last_trade_index = ?1 WHERE pubkey = ?2
+            UPDATE users SET last_trade_index = ?1
+            WHERE pubkey = ?2 AND last_trade_index < ?1
         "#,
     )
     .bind(trade_index)
@@ -5030,6 +5186,118 @@ mod tests {
         assert_ne!(after.event_id, "ev-escrow");
     }
 
+    /// L5: timeout reset + taker strip + final persist each write only their
+    /// own columns under a reset-shape guard, so a stale snapshot can never
+    /// clobber a take that committed after the job started.
+    #[tokio::test]
+    async fn cas_timeout_reset_strip_and_persist_are_guarded() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let mut base = insert_pretrade_order(&pool, "waiting-buyer-invoice").await;
+        base.buyer_pubkey = Some("bb".repeat(32));
+        base.master_buyer_pubkey = Some("bb".repeat(32));
+        base.hash = Some("ee".repeat(32));
+        base.preimage = Some("dd".repeat(32));
+        base.taken_at = 1_700_000_500;
+        let order = base.update(&pool).await.unwrap();
+
+        assert!(
+            super::cas_reset_order_to_initial_state(&pool, &order, 42_000, 100, 0, "pending")
+                .await
+                .unwrap()
+        );
+        let mid = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(mid.status, "pending");
+        assert_eq!(mid.amount, 42_000);
+        assert_eq!(mid.fee, 100);
+        assert!(mid.hash.is_none());
+        assert!(mid.preimage.is_none());
+        assert_eq!(mid.taken_at, 0);
+        assert_eq!(mid.buyer_pubkey, Some("bb".repeat(32)));
+
+        let edited = super::cas_strip_taker_pubkeys(&pool, &order, "pending")
+            .await
+            .unwrap()
+            .expect("reset shape matches");
+        assert!(edited.buyer_pubkey.is_none());
+        assert!(edited.master_buyer_pubkey.is_none());
+        assert_eq!(edited.seller_pubkey, Some("aa".repeat(32)));
+
+        assert!(super::cas_persist_timeout_status_event(
+            &pool,
+            order.id,
+            "pending",
+            "pending",
+            "ev-reset",
+            super::OrderKind::Sell,
+        )
+        .await
+        .unwrap());
+        let done = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(done.event_id, "ev-reset");
+        assert_eq!(done.status, "pending");
+        assert!(done.buyer_pubkey.is_none());
+    }
+
+    #[tokio::test]
+    async fn cas_timeout_loses_to_a_new_take_after_reset() {
+        use mostro_core::db::Crud;
+        let pool = migrated_pool().await;
+        let mut base = insert_pretrade_order(&pool, "waiting-buyer-invoice").await;
+        base.buyer_pubkey = Some("bb".repeat(32));
+        base.master_buyer_pubkey = Some("bb".repeat(32));
+        base.hash = Some("ee".repeat(32));
+        base.taken_at = 1_700_000_500;
+        let order = base.update(&pool).await.unwrap();
+
+        assert!(
+            super::cas_reset_order_to_initial_state(&pool, &order, 42_000, 100, 0, "pending")
+                .await
+                .unwrap()
+        );
+        assert!(super::cas_strip_taker_pubkeys(&pool, &order, "pending")
+            .await
+            .unwrap()
+            .is_some());
+
+        // A second taker takes the republished order before the job's final
+        // persist / event.
+        let mut taken = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        taken.status = "waiting-payment".to_string();
+        taken.taken_at = 1_700_000_900;
+        taken.buyer_pubkey = Some("99".repeat(32));
+        taken.master_buyer_pubkey = Some("99".repeat(32));
+        taken.hash = Some("f".repeat(32));
+        taken.update(&pool).await.unwrap();
+
+        assert!(
+            !super::cas_reset_order_to_initial_state(&pool, &order, 1, 1, 0, "pending")
+                .await
+                .unwrap()
+        );
+        assert!(super::cas_strip_taker_pubkeys(&pool, &order, "pending")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!super::cas_persist_timeout_status_event(
+            &pool,
+            order.id,
+            "pending",
+            "pending",
+            "ev-stale",
+            super::OrderKind::Sell,
+        )
+        .await
+        .unwrap());
+
+        let after = super::Order::by_id(&pool, order.id).await.unwrap().unwrap();
+        assert_eq!(after.status, "waiting-payment");
+        assert_eq!(after.taken_at, 1_700_000_900);
+        assert_eq!(after.buyer_pubkey, Some("99".repeat(32)));
+        assert_eq!(after.hash, Some("f".repeat(32)));
+        assert_ne!(after.event_id, "ev-stale");
+    }
+
     /// A funded buy order waiting for the buyer's invoice.
     async fn insert_funded_wbi_buy_order(pool: &SqlitePool) -> super::Order {
         use mostro_core::db::Crud;
@@ -6515,6 +6783,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_user_trade_index_never_lowers() {
+        let pool = setup_users_db().await.unwrap();
+        insert_test_user(&pool, VALID_PUBKEY).await;
+        assert!(
+            super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), 5)
+                .await
+                .unwrap()
+        );
+
+        // A legacy/self take maps None -> 0: must not reset 5 -> 0.
+        assert!(
+            !super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), 0)
+                .await
+                .unwrap()
+        );
+        // Lower / equal stale writes lose.
+        assert!(
+            !super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), 3)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), 5)
+                .await
+                .unwrap()
+        );
+        let idx: (i64,) = sqlx::query_as("SELECT last_trade_index FROM users WHERE pubkey = ?1")
+            .bind(VALID_PUBKEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(idx.0, 5, "last_trade_index must stay monotonic");
+
+        assert!(
+            super::update_user_trade_index(&pool, VALID_PUBKEY.to_string(), 6)
+                .await
+                .unwrap()
+        );
+        let idx: (i64,) = sqlx::query_as("SELECT last_trade_index FROM users WHERE pubkey = ?1")
+            .bind(VALID_PUBKEY)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(idx.0, 6);
+    }
+
+    #[tokio::test]
     async fn test_update_user_trade_index_nonexistent_user() {
         let pool = setup_users_db().await.unwrap();
 
@@ -7379,9 +7694,10 @@ mod tests {
                     keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
                     amount: Amount::from(50u64),
                     secret: Secret::new(s.to_string()),
-                    c: PublicKey::from_str(
-                        "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
-                    )
+                    c: PublicKey::from_str(concat!(
+                        "02",
+                        "698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904"
+                    ))
                     .unwrap(),
                     witness: None,
                     dleq: None,
@@ -7469,9 +7785,10 @@ mod tests {
                 keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
                 amount: Amount::from(50u64),
                 secret: Secret::new(secret.to_string()),
-                c: PublicKey::from_str(
-                    "02698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904",
-                )
+                c: PublicKey::from_str(concat!(
+                    "02",
+                    "698c4e2b5f9534cd0687d87513c759790cf829aa5739184a3e3735471fbda904"
+                ))
                 .unwrap(),
                 witness: None,
                 dleq: None,

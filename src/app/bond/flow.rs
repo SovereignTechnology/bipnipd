@@ -618,6 +618,31 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     bond: &Bond,
     ln: &mut L,
 ) -> Result<ReleaseBondOutcome, MostroError> {
+    release_bond_if_state_inner(pool, bond, ln, false).await
+}
+
+/// Release a `Locked` range-maker parent only if no slice child row exists.
+///
+/// The NOT EXISTS guard lives in the same UPDATE statement as the
+/// `Locked -> Released` CAS, so it serialises against
+/// `record_maker_slice_slash`'s single-statement `INSERT ... WHERE NOT
+/// EXISTS child AND EXISTS parent Locked`: either the insert commits first
+/// and this returns `StateMoved` (the caller must settle instead), or this
+/// commits first and the insert's parent-Locked guard fails.
+pub(crate) async fn release_locked_bond_if_no_slices<L: CancelLightning + Send>(
+    pool: &Pool<Sqlite>,
+    bond: &Bond,
+    ln: &mut L,
+) -> Result<ReleaseBondOutcome, MostroError> {
+    release_bond_if_state_inner(pool, bond, ln, true).await
+}
+
+async fn release_bond_if_state_inner<L: CancelLightning + Send>(
+    pool: &Pool<Sqlite>,
+    bond: &Bond,
+    ln: &mut L,
+    require_no_slices: bool,
+) -> Result<ReleaseBondOutcome, MostroError> {
     // Parse `state` once into the enum so callers don't depend on the
     // `Display` form for control flow (and a malformed value short-
     // circuits to "no-op" instead of falsely transitioning).
@@ -637,7 +662,23 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
     // cancelling the winner's HTLC. A miss means that row already moved;
     // leave it, and do not cancel.
     let released_at = Utc::now().timestamp();
-    let claimed =
+    let claimed = if require_no_slices {
+        sqlx::query(
+            "UPDATE bonds SET state = ?, released_at = ? \
+             WHERE id = ? AND state = ? \
+               AND NOT EXISTS (SELECT 1 FROM bonds \
+                               WHERE parent_bond_id = ? \
+                                 AND child_order_id IS NOT NULL)",
+        )
+        .bind(BondState::Released.to_string())
+        .bind(released_at)
+        .bind(bond.id)
+        .bind(&bond.state)
+        .bind(bond.id)
+        .execute(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?
+    } else {
         sqlx::query("UPDATE bonds SET state = ?, released_at = ? WHERE id = ? AND state = ?")
             .bind(BondState::Released.to_string())
             .bind(released_at)
@@ -645,7 +686,8 @@ pub(crate) async fn release_bond_if_state_with<L: CancelLightning + Send>(
             .bind(&bond.state)
             .execute(pool)
             .await
-            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?
+    };
     if claimed.rows_affected() == 0 {
         info!(
             bond_id = %bond.id,
@@ -1673,6 +1715,30 @@ pub async fn expire_unpaid_maker_bonds(
     Ok(closed)
 }
 
+/// Claim a canceled bond's `Requested|Locked -> Released` transition in a
+/// single guarded UPDATE, writing only `state` and `released_at`. Returns
+/// false when the row moved on (e.g. a concurrent slash set
+/// `PendingSettle`) or was already terminal.
+async fn claim_canceled_bond_release(
+    pool: &Pool<Sqlite>,
+    bond_id: Uuid,
+    released_at: i64,
+) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE bonds SET state = ?, released_at = ? \
+         WHERE id = ? AND state IN (?, ?)",
+    )
+    .bind(BondState::Released.to_string())
+    .bind(released_at)
+    .bind(bond_id)
+    .bind(BondState::Requested.to_string())
+    .bind(BondState::Locked.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
 /// Subscriber callback for `InvoiceState::Canceled`: bond never locked
 /// (taker abandoned the invoice, LND auto-canceled on expiration, or
 /// the bond was cancelled by `release_bond` because another concurrent
@@ -1701,13 +1767,20 @@ async fn on_bond_invoice_canceled(hash: &str, pool: &Pool<Sqlite>) -> Result<(),
         return Ok(());
     }
 
-    let mut updated = bond.clone();
-    updated.state = BondState::Released.to_string();
-    updated.released_at = Some(Utc::now().timestamp());
-    updated
-        .update(pool)
-        .await
-        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    // Guarded UPDATE: only a still-active bond becomes Released, and only
+    // these two columns are written. A concurrent Locked->PendingSettle
+    // slash (or a full Locked enrollment with taker/locked_at fields) that
+    // committed after our read must survive; a stale full-row `Bond::update`
+    // would revert it to Released and drop the slash record.
+    let released = claim_canceled_bond_release(pool, bond.id, Utc::now().timestamp()).await?;
+    if !released {
+        info!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            "Bond left active state before cancel callback claimed it; leaving it to its owner"
+        );
+        return Ok(());
+    }
 
     info!(
         "Bond {} marked Released after LND cancel (order {})",
@@ -4112,6 +4185,74 @@ mod tests {
             .unwrap();
         assert_eq!(after.state, BondState::Slashed.to_string());
         assert_eq!(after.released_at, created.released_at);
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_writes_only_state_and_released_at() {
+        // A Locked bond with taker/lock fields must keep them when the
+        // callback releases it (guarded UPDATE, no full-row clone write).
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let mut b = make_bond(order_id, BondState::Locked);
+        b.hash = Some("a".repeat(64));
+        b.locked_at = Some(1_700_000_111);
+        b.taker_identity = Some("t".repeat(64));
+        create_bond(&pool, b).await.unwrap();
+
+        on_bond_invoice_canceled(&"a".repeat(64), &pool)
+            .await
+            .expect("cancel callback");
+
+        let after = find_bond_by_hash(&pool, &"a".repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, BondState::Released.to_string());
+        assert!(after.released_at.is_some());
+        assert_eq!(
+            after.locked_at,
+            Some(1_700_000_111),
+            "concurrent lock metadata must survive the release"
+        );
+        assert_eq!(after.taker_identity, Some("t".repeat(64)));
+    }
+
+    #[tokio::test]
+    async fn canceled_callback_cas_misses_when_slash_claimed_pending_settle() {
+        // Snapshot read as Locked; before the callback's UPDATE a concurrent
+        // slash moved the row to PendingSettle. The guarded release must
+        // report false and leave the slash metadata intact.
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id).await;
+        let mut b = make_bond(order_id, BondState::Locked);
+        b.hash = Some("b".repeat(64));
+        let snapshot = create_bond(&pool, b).await.unwrap();
+
+        sqlx::query("UPDATE bonds SET state = ?, slashed_reason = ? WHERE id = ?")
+            .bind(BondState::PendingSettle.to_string())
+            .bind("timeout")
+            .bind(snapshot.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let claimed = claim_canceled_bond_release(&pool, snapshot.id, 1_700_000_222)
+            .await
+            .unwrap();
+        assert!(
+            !claimed,
+            "PendingSettle must not be released by the callback"
+        );
+        let after = find_bond_by_hash(&pool, &"b".repeat(64))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.state, BondState::PendingSettle.to_string());
+        assert_eq!(after.slashed_reason.as_deref(), Some("timeout"));
+        assert_eq!(after.released_at, None);
     }
 
     #[tokio::test]
