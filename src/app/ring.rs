@@ -3170,6 +3170,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn closing_a_ring_again_does_not_move_the_deadline_for_claims() {
+        let ctx = ctx().await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        // Nobody opened a channel: both bonds are taken, and the ring closes.
+        let end = ring.window_ends_at();
+        bonds_pass(&ctx, end).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+
+        let deadline = end + BOND_CLAIM_WINDOW_SECS;
+        for to in [PARTIAL, SUCCESS] {
+            assert!(!close(ctx.pool(), id, to, deadline - 1).await.unwrap());
+        }
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        liquidity_bond::forfeit_unclaimed(ctx.pool(), deadline)
+            .await
+            .unwrap();
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::FORFEITED; 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_that_comes_after_the_verdict_changes_nothing() {
+        let ctx = ctx().await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+        report(&ctx, id, b, Action::RingEdgeOpened, edge(&ring, 2)).await;
+
+        // The verdict takes b's bond, and the node does not settle it yet. Only then the
+        // instance gets to a's confirmation, which had come in time.
+        let end = ring.window_ends_at();
+        let unsure = MockNode::new();
+        unsure.set_settle_unanswered(true);
+        bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+        let confirmation = Some(edge(&ring, 2));
+        let late = a
+            .send(&ctx, Some(id), Action::RingEdgeVerified, confirmation)
+            .await;
+        assert_eq!(status(&ctx, id).await, OPEN);
+        assert_eq!(refused(late), CantDoReason::NotAllowedByStatus);
+        assert!(!close(ctx.pool(), id, SUCCESS, end).await.unwrap());
+
+        // The ring closes once the node has settled, and a can claim the bond.
+        bonds_pass(&ctx, end).await;
+        pass_at(&ctx, end).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::RELEASED, liquidity_bond::SLASHED]
+        );
+        assert_eq!(closed_of(a).await.slashed, vec![1]);
+        assert_eq!(outcome_of(&ctx, &ring, b).await, "missing");
+        let (invoice, _) = testing::invoice(payout_sat(BOND) * 1_000, 3_600);
+        let claim = claim_with(ring.id(), &invoice).unwrap();
+        report(&ctx, id, a, Action::RingBondClaim, claim).await;
+    }
+
+    #[tokio::test]
+    async fn a_verdict_that_comes_after_the_confirmation_or_the_close_takes_no_bond() {
+        let ctx = ctx().await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+        let take = |from: &Party, to: &Party| {
+            let payer = from.identity.public_key().to_hex();
+            let recipient = to.identity.public_key().to_hex();
+            let trade = to.trade.public_key().to_hex();
+            let pool = ctx.pool().clone();
+            async move {
+                let bonds = liquidity_bond::of_order(&pool, RING, id).await.unwrap();
+                let bond = bonds.iter().find(|bond| bond.payer_identity == payer);
+                let bond = bond.expect("a bond").id;
+                liquidity_bond::slash(&pool, &*testing::shared(), bond, &recipient, &trade, now())
+                    .await
+                    .unwrap()
+            }
+        };
+        // The verdict was reached before b confirmed a's channel, and is carried out after it.
+        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+        assert!(!take(a, b).await);
+        // The same for a ring that is over by then.
+        assert!(advance(ctx.pool(), id, &[OPEN], SUCCESS).await.unwrap());
+        assert!(!take(b, a).await);
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::LOCKED; 2]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_ring_that_cannot_be_judged_does_not_hold_up_another() {
+        let ctx = ctx().await;
+        let stuck = [Party::bonded(), Party::new()];
+        let (stuck_id, stuck_ring, _) = bonded(&ctx, &stuck).await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let end = ring.window_ends_at().max(stuck_ring.window_ends_at());
+
+        // Nobody opened a channel. The node cannot say so for the first ring, and does not
+        // answer the settles of the second.
+        let blind_to = node_of(at(&stuck, &stuck_ring, 0));
+        let unsure = MockNode::new();
+        unsure.set_settle_unanswered(true);
+        unsure.set_graph_fails_for(&blind_to);
+        assert!(bond_pass(ctx.pool(), &*unsure, end).await.is_err());
+        let taken = vec![liquidity_bond::SLASHED; 2];
+        assert_eq!(bond_states(&ctx, id, &parties, &ring).await, taken);
+
+        // The node answers them, while it still cannot judge the first ring.
+        testing::shared().set_graph_fails_for(&blind_to);
+        assert!(bond_pass(ctx.pool(), &*testing::shared(), end)
+            .await
+            .is_err());
+        pass_at(&ctx, end).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(status(&ctx, stuck_id).await, OPEN);
+    }
+
+    #[tokio::test]
     async fn a_bond_above_the_instances_limit_and_the_instances_own_bond_messages_are_refused() {
         let ctx = ctx().await;
         // The instance's limit is a million satoshi; the terms themselves allow this bond.

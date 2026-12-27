@@ -1079,6 +1079,8 @@ pub(crate) mod testing {
         unsynced: bool,
         /// True when settles are not answered, while everything else is.
         settle_unanswered: bool,
+        /// A node whose channels cannot be asked for, while those of every other can.
+        graph_fails_for: Option<String>,
         pay_outcome: Option<PaymentState>,
     }
 
@@ -1156,6 +1158,11 @@ pub(crate) mod testing {
         /// The node stops answering settles, or answers them again.
         pub(crate) fn set_settle_unanswered(&self, unanswered: bool) {
             self.inner.lock().expect("node").settle_unanswered = unanswered;
+        }
+
+        /// The node cannot say which channels `node` has.
+        pub(crate) fn set_graph_fails_for(&self, node: &str) {
+            self.inner.lock().expect("node").graph_fails_for = Some(node.to_string());
         }
 
         /// What the next payments end as; `None` means they succeed.
@@ -1346,7 +1353,7 @@ pub(crate) mod testing {
 
         async fn graph_channels(&self, node: &str) -> Result<Vec<GraphChannel>, BackendError> {
             let inner = self.inner.lock().expect("node");
-            if inner.down {
+            if inner.down || inner.graph_fails_for.as_deref() == Some(node) {
                 return Err(down());
             }
             Ok(inner.graph.get(node).cloned().unwrap_or_default())
