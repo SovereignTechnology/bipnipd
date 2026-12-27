@@ -6,6 +6,8 @@ pub mod config;
 pub mod db;
 pub mod escrow;
 pub mod flow;
+#[cfg(test)]
+mod fuzz_tests;
 pub mod lightning;
 pub mod lnurl;
 pub mod messages;
