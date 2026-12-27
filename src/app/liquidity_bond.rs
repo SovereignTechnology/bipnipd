@@ -1336,7 +1336,23 @@ pub(crate) mod testing {
         let payment_hash = sha256::Hash::from_str(&hash).expect("a hash");
         let secp = BitcoinSecp::new();
         let key = BitcoinKey::from_slice(&[0x42; 32]).expect("a key");
-        let invoice = InvoiceBuilder::new(Currency::Regtest)
+        // `claim` refuses an invoice of another chain than the node's, which is global to all
+        // tests: some set it to mainnet, others to regtest. So set it, and use what is there.
+        let _ = crate::LN_STATUS.set(crate::lightning::LnStatus {
+            version: "test".to_string(),
+            node_pubkey: "00".repeat(32),
+            commit_hash: "test".to_string(),
+            node_alias: "test-node".to_string(),
+            chains: vec!["bitcoin".to_string()],
+            networks: vec!["regtest".to_string()],
+            uris: vec![],
+        });
+        let network = crate::LN_STATUS.get().and_then(|s| s.networks.first());
+        let currency = match network.map(String::as_str) {
+            Some("mainnet") => Currency::Bitcoin,
+            _ => Currency::Regtest,
+        };
+        let invoice = InvoiceBuilder::new(currency)
             .description("bond claim".into())
             .payment_hash(payment_hash)
             .payment_secret(PaymentSecret([7u8; 32]))
