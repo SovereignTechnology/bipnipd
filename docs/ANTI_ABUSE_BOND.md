@@ -981,12 +981,16 @@ or a legacy admin client):
       scheduler takes that release forward only if the trade settle got no
       answer, or the daemon stopped before this write, and nobody repeated the
       resolution for ten minutes. If the write itself fails, the claim is
-      withdrawn. A solver's trade settle waits one minute for LND at most, so the
-      scheduler does not overtake one that is still running. Should the order have
-      left `dispute` all the same, nothing of the resolution is written: the solver
-      gets `CantDo(CantDoReason::NotAllowedByStatus)`, and the log tells the operator
-      to look at the order's bonds. A row that already left `Locked` is not touched
-      and nothing is settled for it; this is logged as an error.
+      withdrawn. If that fails too, the log says so: repeat the resolution
+      within ten minutes, or the scheduler closes the order with the payout
+      to the buyer and without the slashes. A solver's trade settle waits
+      one minute for LND at most, so the scheduler does not overtake one
+      that is still running. Should the order have left `dispute` all the
+      same, nothing of the resolution is written: the solver gets
+      `CantDo(CantDoReason::NotAllowedByStatus)`, and the log tells the
+      operator to look at the order's bonds. A row that already left
+      `Locked` is not touched and nothing is settled for it; this is logged
+      as an error.
    2. **Settle the bond hold invoice** (`finish_bond_ruling`) via
       `settle_hold_invoice(preimage)`. This claims the bonded sats into
       Mostro's wallet at slash time. LND's idempotent "already settled"
