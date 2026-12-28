@@ -46,7 +46,7 @@ jobs:
       # token itself.
       DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           path: mostro
@@ -65,7 +65,7 @@ jobs:
       # fetched with a read-only deploy key (secret ORTSOM_DEPLOY_KEY, deploy
       # key `mostro-ci` on MostroP2P/ortsom). The key is only handed to this
       # step and not left in the git config for the steps that follow.
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: MostroP2P/ortsom
           ref: ${{ steps.pin.outputs.ref }}
