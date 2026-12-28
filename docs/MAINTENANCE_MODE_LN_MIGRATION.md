@@ -609,15 +609,22 @@ They still count, so start with `allow_node_change = true`: the daemon ends
 the ones the new node does not know as `released`, and the old node's HTLCs
 refund the payers at expiry. Two kinds need a look before that start:
 
-- `claimed`: the new node will pay them. Ask the recipient whether the old one
-  already did, and if so set the row to `paid`. If it did not, set `slashed_at`
-  to the present Unix time, and `payout_attempts` to 0. The new node cannot pay
-  an invoice that has expired (`payout_expires_at`): the bond goes back to
-  `slashed`, and its recipient has seven days from `slashed_at` to send another
-  one. If those are over already, the bond is forfeited at once, and after ten
-  invoices (`payout_attempts`) no other one is accepted. The daemon does not
-  tell the recipient that another invoice is needed: do it yourself, as in
-  step 4.
+- `claimed`: the new node would pay them, but the old one may have paid already,
+  or its payment may still be under way. The new node cannot see that payment,
+  and its recipient cannot tell it from one that was never sent. So set the row
+  to `paid` and write down its `id`: nothing is sent then, and no other invoice
+  is accepted.
+  Find out what became of the payment. The old node's own database settles it, if
+  you still have it (`lncli trackpayment`), unless it says `IN_FLIGHT`. A node
+  restored from its seed knows none of its earlier payments.
+  Otherwise wait until 2016 blocks, about two weeks, have passed since the old
+  node stopped: nothing it sent can arrive after that, unless its
+  `max-cltv-expiry` was raised. Then ask the recipient whether it came. If it
+  did, leave the row.
+  If it did not, stop the daemon, set `state = 'slashed'`, `payout_attempts = 0`
+  and `slashed_at` to the present Unix time, and start it again. The recipient
+  has seven days from `slashed_at` to send another invoice. The daemon does not
+  tell them: do it yourself, as in step 4.
 - `slashed` with `node_done = 0`: the old node may have collected the bond
   without the daemon hearing of it. Ask the payer whether the payment went
   through; once its timeout has passed, the payer's node always knows. If it
