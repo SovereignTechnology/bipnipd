@@ -897,12 +897,19 @@ async fn bonding_step(
     let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(halfway);
     if now < pay_by {
         let description = format!("bipnip ring bond {}", &ring_id[..16]);
+        let begun = std::time::Instant::now();
         for member in &members {
             if had
                 .iter()
                 .any(|bond| bond.payer_identity == member.identity)
             {
                 continue;
+            }
+            // The invoices before this one took their time, and the time to pay ends for all of
+            // them at once.
+            let now = now.saturating_add(begun.elapsed().as_secs());
+            if now >= pay_by {
+                break;
             }
             let request = liquidity_bond::Request {
                 kind: RING,
@@ -2845,6 +2852,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_node_that_is_slow_with_the_invoices_does_not_stretch_the_time_to_pay() {
+        let ctx = ctx().await;
+        let node = testing::MockNode::new();
+        node.set_slow(std::time::Duration::from_millis(1_100));
+        // So long before the time to pay is over: the second invoice is a second shorter, or is
+        // not made any more.
+        for (left, asked) in [(100, 2), (1, 1)] {
+            let parties = [hurried(3_600), Party::new()];
+            let (id, ring) = filled(&ctx, &parties).await;
+            assert!(advance(ctx.pool(), id, &[COMMITTING], BONDING)
+                .await
+                .unwrap());
+            let at = ring.created_at + 1_800 - left;
+            bonding_step(ctx.pool(), &*node, id, at).await.unwrap();
+            let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
+                .await
+                .unwrap();
+            let mut expiries: Vec<_> = (bonds.iter())
+                .map(|bond| u64::from(node.expiry(&bond.payment_hash).unwrap()))
+                .collect();
+            expiries.sort_by_key(|expiry| std::cmp::Reverse(*expiry));
+            assert_eq!(expiries.len(), asked, "{left}");
+            for (expiry, before) in expiries.iter().zip(0..) {
+                assert!(expiry + before <= left, "{expiries:?} of {left}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn bonds_locked_in_time_open_the_ring_a_pass_after_the_time_to_pay() {
         let ctx = ctx().await;
         let parties = [hurried(3_600), Party::new()];
@@ -2867,17 +2903,18 @@ mod tests {
     #[tokio::test]
     async fn a_ring_brought_to_its_bonds_after_half_of_its_window_is_canceled_without_an_invoice() {
         let ctx = ctx().await;
-        // The last commit came a second before half of the window was over: a second to pay.
+        // The last commit came ten seconds before half of the window was over: ten to pay.
         let parties = [hurried(3_600), Party::new()];
         let (id, ring) = filled(&ctx, &parties).await;
         assert!(advance(ctx.pool(), id, &[COMMITTING], BONDING)
             .await
             .unwrap());
-        bonds_pass(&ctx, ring.created_at + 1_799).await;
+        bonds_pass(&ctx, ring.created_at + 1_790).await;
         assert_eq!(status(&ctx, id).await, BONDING);
         for party in &parties {
             let hash = bond_hash(party).await;
-            assert_eq!(testing::shared().expiry(&hash), Some(1));
+            let expiry = testing::shared().expiry(&hash).unwrap();
+            assert!((1..=10).contains(&expiry), "{expiry}");
         }
 
         // It came when half was over: nobody is asked to pay.

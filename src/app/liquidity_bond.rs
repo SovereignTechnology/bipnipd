@@ -991,7 +991,7 @@ pub struct OwnBinding {
     event: Option<Event>,
     /// The date of the first one.
     since: u64,
-    /// True once a relay has taken one.
+    /// True once a relay has taken it.
     sent: bool,
     /// When the first one was signed, and from then on when the relays were last asked.
     looked_at: u64,
@@ -1210,14 +1210,17 @@ async fn look_after_binding(
                 newest.statement.network.as_str(),
                 newest.statement.created_at
             );
-            let event = node_binding_event(node, keys, now).await?;
-            crate::publish::send_event_first_ack(client, &event, |_| {}).await?;
-            own.event = Some(event);
+            // Ours from the moment it leaves: it can reach a relay although this look ends before
+            // one says so. Until one does, the next passes send this same event.
+            let event = own.event.insert(node_binding_event(node, keys, now).await?);
+            own.sent = false;
+            crate::publish::send_event_first_ack(client, event, |_| {}).await?;
             own.sent = true;
         }
         AfterLook::Stop(revoked) => {
             own.revoked = true;
-            let outranked = own.sent && ours.statement.created_at > revoked.statement.created_at;
+            // Whether or not a relay said that it has ours.
+            let outranked = ours.statement.created_at > revoked.statement.created_at;
             tracing::error!(
                 "liquidity bonds: the owner of this instance's node revoked its binding to {}, \
                  dated {}. The binding is not published again in this run, and {}. Turn bonds \
@@ -1225,8 +1228,8 @@ async fn look_after_binding(
                 revoked.statement.nostr_pubkey,
                 revoked.statement.created_at,
                 if outranked {
-                    "members may still pay bonds: a newer binding went out before the revocation \
-                     could be read, so revoke once more"
+                    "members may still pay bonds: a newer binding may have gone out before the \
+                     revocation could be read, so revoke once more"
                 } else {
                     "members will not pay bonds"
                 }
@@ -1286,6 +1289,8 @@ pub(crate) mod testing {
         /// Nodes the graph knows, with their public channels and capacity, set by a test.
         nodes: HashMap<String, (u32, u64)>,
         down: bool,
+        /// How long the node takes to make a hold invoice.
+        slow: Duration,
         /// True when the node says it is not synced to chain and graph yet.
         unsynced: bool,
         pay_outcome: Option<PaymentState>,
@@ -1358,6 +1363,10 @@ pub(crate) mod testing {
             self.inner.lock().expect("node").unsynced = unsynced;
         }
 
+        pub(crate) fn set_slow(&self, slow: Duration) {
+            self.inner.lock().expect("node").slow = slow;
+        }
+
         pub(crate) fn set_down(&self, down: bool) {
             self.inner.lock().expect("node").down = down;
         }
@@ -1424,6 +1433,10 @@ pub(crate) mod testing {
         }
 
         async fn add_hold_invoice(&self, req: &HoldInvoiceRequest) -> Result<String, BackendError> {
+            let slow = self.inner.lock().expect("node").slow;
+            if !slow.is_zero() {
+                tokio::time::sleep(slow).await;
+            }
             let mut inner = self.inner.lock().expect("node");
             if inner.down {
                 return Err(down());
@@ -2549,6 +2562,72 @@ mod tests {
         bound.step(3_000).await.unwrap();
         let again = vec![their_word(2_500), bound.own_word(3_000)];
         assert_eq!(bound.held().await, again);
+    }
+
+    #[tokio::test]
+    async fn a_new_binding_no_relay_took_yet_is_sent_again_with_its_date() {
+        use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
+        use nostr_sdk::prelude::MachineReadablePrefix;
+        use std::future::Future;
+        use std::net::SocketAddr;
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Debug, Clone, Default)]
+        struct Refuses(Arc<AtomicBool>);
+        impl WritePolicy for Refuses {
+            fn admit_event<'a>(
+                &'a self,
+                _event: &'a Event,
+                _addr: &'a SocketAddr,
+            ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+                let refuses = self.0.load(Ordering::SeqCst);
+                Box::pin(async move {
+                    if refuses {
+                        WritePolicyResult::reject(MachineReadablePrefix::Error, "not now")
+                    } else {
+                        WritePolicyResult::Accept
+                    }
+                })
+            }
+        }
+
+        let refuses = Refuses::default();
+        let mut bound = Bound::unpublished().await;
+        bound.relay = LocalRelay::builder().write_policy(refuses.clone()).build();
+        bound.relay.run().await.unwrap();
+        bound.client = client_of(&[bound.relay.url().await]).await;
+        bound.step(0).await.unwrap();
+        let (other, stranger) = (Keys::generate(), Keys::generate());
+        let ours = bound.keys.clone();
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 60)
+            .await;
+        let theirs = (BindingAction::Bind, other.public_key().to_hex(), 60);
+
+        refuses.0.store(true, Ordering::SeqCst);
+        assert!(bound.step(600).await.is_err());
+        let signed = bound.own.event.clone();
+        assert!(bound.step(610).await.is_err());
+        let before = vec![bound.own_word(0), theirs.clone()];
+        assert_eq!(bound.held().await, before);
+        refuses.0.store(false, Ordering::SeqCst);
+        bound.step(620).await.unwrap();
+        assert_eq!(bound.own.event, signed);
+        assert_eq!(
+            bound.held().await,
+            vec![theirs.clone(), bound.own_word(600)]
+        );
+
+        // The owner revoked while it had not gone out: that is the newer word.
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 610)
+            .await;
+        bound.step(1_200).await.unwrap();
+        assert!(bound.own.revoked);
+        let revoked = (BindingAction::Revoke, ours.public_key().to_hex(), 610);
+        let held = vec![theirs, bound.own_word(600), revoked];
+        assert_eq!(bound.held().await, held);
     }
 
     #[tokio::test]

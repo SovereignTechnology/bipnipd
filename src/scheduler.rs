@@ -83,16 +83,24 @@ pub async fn start_scheduler(ctx: AppContext) {
 /// instance's node, and only on an instance whose operator turned bonds on
 /// (`[liquidity]` in settings.toml). Such an instance also publishes its
 /// node binding here and looks after it
-/// (`app::liquidity_bond::publish_node_binding`).
+/// (`app::liquidity_bond::publish_node_binding`), in a task of its own: a
+/// relay that is slow to answer there does not hold up the bonds, nor the
+/// other way round.
 ///
 /// Once a minute it also publishes the outcomes this instance signed about
 /// the rings and lease bonds it saw end (`app::liquidity_outcome`).
 async fn job_lease_housekeeping(ctx: AppContext) {
+    let bound = ctx.clone();
     tokio::spawn(async move {
-        let mut tick: u64 = 0;
         let mut binding = crate::app::liquidity_bond::OwnBinding::default();
         loop {
-            crate::app::liquidity_bond::publish_node_binding(&ctx, &mut binding).await;
+            crate::app::liquidity_bond::publish_node_binding(&bound, &mut binding).await;
+            tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
+        }
+    });
+    tokio::spawn(async move {
+        let mut tick: u64 = 0;
+        loop {
             tokio::time::sleep(tokio::time::Duration::from_secs(10)).await;
             tick += 1;
             crate::app::ring::bond_pass_now(&ctx).await;
