@@ -611,11 +611,13 @@ refund the payers at expiry. Two kinds need a look before that start:
 
 - `claimed`: the new node will pay them. Ask the recipient whether the old one
   already did, and if so set the row to `paid`. If it did not, set `slashed_at`
-  to the present Unix time. The new node cannot pay an invoice that has expired
-  (`payout_expires_at`): the bond goes back to `slashed`, and its recipient has
-  seven days from `slashed_at` to send another one. If those are over already,
-  the bond is forfeited at once. The daemon does not tell the recipient that
-  another invoice is needed: do it yourself, as in step 4.
+  to the present Unix time, and `payout_attempts` to 0. The new node cannot pay
+  an invoice that has expired (`payout_expires_at`): the bond goes back to
+  `slashed`, and its recipient has seven days from `slashed_at` to send another
+  one. If those are over already, the bond is forfeited at once, and after ten
+  invoices (`payout_attempts`) no other one is accepted. The daemon does not
+  tell the recipient that another invoice is needed: do it yourself, as in
+  step 4.
 - `slashed` with `node_done = 0`: the old node may have collected the bond
   without the daemon hearing of it. Ask the payer whether the payment went
   through; once its timeout has passed, the payer's node always knows. If it
