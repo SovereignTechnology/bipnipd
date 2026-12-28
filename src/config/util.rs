@@ -9,6 +9,7 @@ use crate::config::constants::{
     MAX_REPUTATION_LIFETIME_SECONDS, MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER,
     MIN_DEV_FEE_PERCENTAGE, MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
 };
+use crate::config::payer_history::PayerHistorySettings;
 use crate::config::secret::read_nsec_env_var;
 use crate::config::wizard;
 use crate::config::{get_mostro_keys, init_mostro_settings, Settings};
@@ -253,6 +254,17 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     }
 
     validate_health_settings(&settings.health)?;
+
+    // The feature is not finished: `fiat-sent` does not ask for a declaration,
+    // and no job deletes the declarations of trades that are over. Drop this
+    // refusal with the change that brings both in.
+    if PayerHistorySettings::enabled(settings.payer_history.as_ref()) {
+        return Err(MostroInternalErr(ServiceError::IOError(
+            "payer_history.enabled must be false: the feature is not finished. A missing \
+             declaration would not stop a trade, and declarations would never be deleted"
+                .to_string(),
+        )));
+    }
 
     Ok(())
 }
@@ -1525,6 +1537,25 @@ mod startup_validation_tests {
                     .contains(&format!("{name} must be greater than 0")),
                 "unexpected message: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn the_unfinished_payer_history_cannot_be_turned_on() {
+        let mut settings = base_settings();
+        settings.payer_history = Some(PayerHistorySettings {
+            enabled: true,
+            ..Default::default()
+        });
+        let err = validate_mostro_settings(&settings).expect_err("it is not finished");
+        assert!(
+            err.to_string()
+                .contains("payer_history.enabled must be false"),
+            "unexpected message: {err}"
+        );
+        for off in [None, Some(PayerHistorySettings::default())] {
+            settings.payer_history = off;
+            validate_mostro_settings(&settings).expect("without it the node starts");
         }
     }
 

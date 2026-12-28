@@ -424,6 +424,9 @@ lnd_resynced_clear_after = 300
 # # bond_cltv_delta = 432
 
 # Payment-account history / anti-triangulation (docs/PAYER_HISTORY_ANTI_TRIANGULATION.md).
+# NOT FINISHED: mostrod refuses to start with `enabled = true`, because nothing
+# checks the declaration at `fiat-sent` yet and nothing deletes old ones. What
+# follows is how it will work.
 # Opt-in, disabled by default. Mostro never sees the buyer's payer details:
 # it stores an HMAC, keyed by this node's secret (`nsec_privkey`), of the hash
 # the buyer commits to, against the buyer's identity key. Keep the secret out

@@ -2,7 +2,8 @@
 
 **Status:** Draft for review · **Target:** `main` (`mostro-core 0.14.5` → needs a
 `mostro-core` minor release, see §6) · **Feature flag:** `[payer_history].enabled`,
-defaults to `false`
+defaults to `false`; until the `fiat-sent` gate and the clean-up of old
+declarations are in, mostrod refuses to start with `true`
 
 This document turns the
 [anti-triangulation specification](https://gist.github.com/grunch/bf70cb2b3cadaa85d4374c40ab17b8d3)
