@@ -16,8 +16,10 @@ use mostro_core::error::MostroError::{self, *};
 use mostro_core::error::ServiceError;
 use mostro_core::reputation::ATTESTATION_LIFETIME_SECS;
 use nostr_sdk::prelude::ToBech32;
+use serde::de::DeserializeOwned;
 use std::fs;
 use std::io::IsTerminal;
+use std::ops::Range;
 use std::path::PathBuf;
 use zeroize::Zeroizing;
 
@@ -30,18 +32,65 @@ const DB_FILENAME: &str = "mostro.db";
 /// Loading errors (malformed file, permission denied, ...) are logged as
 /// warnings instead of being silently swallowed, so misconfigured deployments
 /// surface the real root cause at startup rather than failing later with an
-/// unrelated empty-key error.
+/// unrelated empty-key error. A malformed line is not repeated in the log: it
+/// can hold the private key.
 fn load_env_file(settings_dir: &std::path::Path) {
     let env_file = settings_dir.join(ENV_FILENAME);
     if !env_file.exists() {
         return;
     }
     if let Err(e) = dotenvy::from_path(&env_file) {
+        let reason = match e {
+            dotenvy::Error::Io(e) => e.to_string(),
+            _ => "a line is not NAME=value, or a quote is not closed".to_string(),
+        };
         tracing::warn!(
             "Failed to load environment file {}: {}. Falling back to settings.toml.",
             env_file.display(),
-            e
+            reason
         );
+    }
+}
+
+/// Reads `T` out of the text of `settings.toml`. A refusal says where the file
+/// is wrong and why, never what stands there: the file holds the node's private
+/// key, and the message ends up on the terminal and in the journal. That rules
+/// out toml's own `Display` and `Debug`, which repeat the text.
+pub(crate) fn parse_settings_text<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+    let refusal = |span: Option<Range<usize>>, reason: String| {
+        let Some(before) = span.and_then(|span| text.get(..span.start)) else {
+            return format!("settings.toml: {reason}");
+        };
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        format!("settings.toml line {line}, column {column}: {reason}")
+    };
+    // toml words a syntax error without the text it is about.
+    let parsed =
+        toml::Deserializer::parse(text).map_err(|e| refusal(e.span(), e.message().to_string()))?;
+    T::deserialize(parsed).map_err(|e| refusal(e.span(), reason_without_value(e.message())))
+}
+
+/// Why a value was refused, without the value: serde quotes it (``invalid type:
+/// integer `5`, expected a string``), and it can be a key or a token. What was
+/// expected comes last and is kept. A message is passed on whole only when it is
+/// known to hold no secret: a key's name, or a refusal worded in
+/// `config::types`.
+fn reason_without_value(message: &str) -> String {
+    const SHOWN_WHOLE: [&str; 6] = [
+        "missing field ",
+        "unknown field ",
+        "slash_node_share_pct must ",
+        "maker_bond_payment_timeout_seconds must ",
+        "hold_invoice_expiration_window must ",
+        "transport = ",
+    ];
+    if SHOWN_WHOLE.iter().any(|start| message.starts_with(start)) {
+        return message.to_string();
+    }
+    match message.rsplit_once(" expected ") {
+        Some((_, expected)) => format!("wrong type or value, expected {expected}"),
+        None => "wrong type or value".to_string(),
     }
 }
 
@@ -612,8 +661,8 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
     );
 
     // Parse TOML content
-    let mut settings: Settings = toml::from_str(&contents)
-        .map_err(|e| MostroInternalErr(ServiceError::IOError(e.to_string())))?;
+    let mut settings: Settings = parse_settings_text(&contents)
+        .map_err(|reason| MostroInternalErr(ServiceError::IOError(reason)))?;
 
     // bipnip: the `[liquidity]` section is read by the module that uses it.
     crate::app::liquidity_bond::load_settings(&contents)?;
@@ -1717,6 +1766,29 @@ mod env_file_tests {
         std::fs::create_dir_all(dir.join(ENV_FILENAME)).expect("create .env dir");
         load_env_file(&dir);
     }
+
+    #[tokio::test]
+    async fn a_broken_env_line_is_reported_and_never_shown() {
+        use crate::app::context::test_utils::logged_on_this_thread;
+        const SECRET: &str = "nsec1thismuststayunseen";
+        let dir = temp_dir("broken-env");
+        for line in [
+            // Without its closing quote a value runs to the end of the file.
+            format!("MOSTRO_TEST_BROKEN_ENV='{SECRET}\nMOSTRO_TEST_BROKEN_ENV_NEXT=1\n"),
+            format!("MOSTRO_TEST_BROKEN_ENV=\"{SECRET}\n"),
+            format!("MOSTRO_TEST_BROKEN_ENV {SECRET}\n"),
+            format!("MOSTRO_TEST_BROKEN_ENV={SECRET} {SECRET}\n"),
+        ] {
+            std::fs::write(dir.join(ENV_FILENAME), &line).expect("write .env");
+            let (_, logs) = logged_on_this_thread(async { load_env_file(&dir) }).await;
+            assert!(!logs.contains(SECRET), "{line}: {logs}");
+            assert!(
+                logs.contains("Failed to load environment file")
+                    && logs.contains("Falling back to settings.toml"),
+                "{line}: {logs}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1782,5 +1854,104 @@ mod init_configuration_file_tests {
             err.starts_with("dev_fee_percentage (99) exceeds maximum"),
             "unexpected message: {err}"
         );
+    }
+
+    /// The shipped template with `line` in place of the first line that starts with `key`, and
+    /// the number of that line.
+    fn template_with(key: &str, line: &str) -> (String, usize) {
+        let mut lines: Vec<&str> = include_str!("../../settings.tpl.toml").lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with(key))
+            .expect("the template has the key");
+        lines[at] = line;
+        (lines.join("\n"), at + 1)
+    }
+
+    #[tokio::test]
+    async fn a_line_that_cannot_be_read_is_named_and_never_shown() {
+        use crate::app::context::test_utils::logged_on_this_thread;
+        const SECRET: &str = "nsec1thismuststayunseen";
+        let dir = temp_config_dir("unseen-line");
+        let config_path = Some(dir.to_string_lossy().into_owned());
+        for (key, line, secret) in [
+            // The syntax is wrong: no quotes, one missing, one too many.
+            ("nsec_privkey", format!("nsec_privkey = {SECRET}"), SECRET),
+            ("nsec_privkey", format!("nsec_privkey = '{SECRET}"), SECRET),
+            ("nsec_privkey", format!("nsec_privkey = \"{SECRET}"), SECRET),
+            (
+                "nsec_privkey",
+                format!("nsec_privkey = '{SECRET}''"),
+                SECRET,
+            ),
+            // The type is wrong: serde quotes the value it refuses.
+            ("nsec_privkey", "nsec_privkey = 48151623".into(), "48151623"),
+            (
+                "nsec_privkey",
+                format!("nsec_privkey = ['{SECRET}']"),
+                SECRET,
+            ),
+            ("port", "auth_token = 48151623".into(), "48151623"),
+            ("port", "port = 48151623".into(), "48151623"),
+            ("port", format!("port = '{SECRET}'"), SECRET),
+            ("pow", format!("transport = '{SECRET}'"), SECRET),
+        ] {
+            let (settings, number) = template_with(key, &line);
+            std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
+            let (error, logs) =
+                logged_on_this_thread(async { load_configuration_file(config_path.clone()) }).await;
+            let error = error.expect_err("the line must stop the load");
+            let shown = init_configuration_file(config_path.clone()).expect_err("so must it here");
+            for text in [&shown, &error.to_string(), &format!("{error:?}"), &logs] {
+                assert!(!text.contains(secret), "{line}: {text}");
+            }
+            // The operator still learns where to look.
+            assert!(
+                shown.starts_with(&format!("settings.toml line {number}, column ")),
+                "{line}: {shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_value_refused_while_it_is_read_keeps_its_reason() {
+        let dir = temp_config_dir("reason-kept");
+        let config_path = Some(dir.to_string_lossy().into_owned());
+        for (key, line, reason) in [
+            ("port", "port = 'abc'", "expected u16"),
+            ("relays", "", "missing field `relays`"),
+            (
+                "[health]",
+                "[cashu]\nmint_url = 'https://mint.example.com'\n[health]",
+                "unknown field `mint_url`, expected ",
+            ),
+            (
+                "pow",
+                "transport = 'gift-wrap'",
+                "transport = \"gift-wrap\" (protocol v1) is no longer supported",
+            ),
+            ("pow", "transport = 'pigeon'", "expected \"nip44\""),
+            (
+                "hold_invoice_expiration_window",
+                "hold_invoice_expiration_window = 0",
+                "hold_invoice_expiration_window must be greater than 0",
+            ),
+            (
+                "[health]",
+                "[anti_abuse_bond]\nslash_node_share_pct = 1.5\n[health]",
+                "slash_node_share_pct must be in [0.0, 1.0], got 1.5",
+            ),
+            (
+                "[health]",
+                "[anti_abuse_bond]\nmaker_bond_payment_timeout_seconds = 0\n[health]",
+                "maker_bond_payment_timeout_seconds must be greater than 0",
+            ),
+        ] {
+            let (settings, _) = template_with(key, line);
+            std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
+            let shown = init_configuration_file(config_path.clone())
+                .expect_err("the line must stop the load");
+            assert!(shown.contains(reason), "{line}: {shown}");
+        }
     }
 }

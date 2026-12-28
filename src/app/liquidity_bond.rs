@@ -145,7 +145,7 @@ static SETTINGS: OnceLock<LiquiditySettings> = OnceLock::new();
 
 /// Reads the `[liquidity]` section out of the text of `settings.toml`.
 pub fn parse_settings(toml_text: &str) -> Result<LiquiditySettings, MostroError> {
-    let file: SettingsFile = toml::from_str(toml_text)
+    let file: SettingsFile = crate::config::util::parse_settings_text(toml_text)
         .map_err(|e| MostroInternalErr(ServiceError::IOError(format!("[liquidity]: {e}"))))?;
     let settings = file.liquidity.unwrap_or_default();
     if !(60..=default_lease_bond_window_secs()).contains(&settings.lease_bond_window_secs) {
@@ -2104,6 +2104,27 @@ mod tests {
         let none = parse_settings("[liquidity]\nbond_grace_blocks = 0\n").unwrap();
         assert_eq!(none.bond_grace_blocks, 0);
         assert!(parse_settings("[liquidity]\nbond_grace_blocks = 145\n").is_err());
+    }
+
+    #[test]
+    fn a_line_that_cannot_be_read_is_named_and_never_shown() {
+        const SECRET: &str = "nsec1thismuststayunseen";
+        for text in [
+            // The whole file is read here, so the broken line can be one of another section.
+            format!("[nostr]\nnsec_privkey = '{SECRET}\n"),
+            format!("[nostr]\nnsec_privkey = {SECRET}\n"),
+            format!("[liquidity]\nbonds = '{SECRET}'\n"),
+            format!("[liquidity]\nmax_bond_sat = ['{SECRET}']\n"),
+        ] {
+            let error = parse_settings(&text).unwrap_err();
+            let shown = error.to_string();
+            assert!(!shown.contains(SECRET), "{shown}");
+            assert!(!format!("{error:?}").contains(SECRET), "{error:?}");
+            assert!(
+                shown.contains("[liquidity]: settings.toml line 2, column "),
+                "{shown}"
+            );
+        }
     }
 
     #[tokio::test]

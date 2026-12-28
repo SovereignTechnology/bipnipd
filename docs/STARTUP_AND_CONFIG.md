@@ -35,7 +35,7 @@ Before settings initialization, the daemon performs (see `src/main.rs`):
 - On first run after creating the file, the process exits so the user can edit `settings.toml`, then restart Mostro.
 - Overrides database URL: `~/.mostro/mostro.db`
 **Settings loading**:
-- Parses TOML into Settings struct
+- Parses TOML into Settings struct. A file that cannot be read is refused with the line, the column and the reason. What stands on that line is never printed, because it can hold the private key. The same goes for a broken line in `.env`: the log warns that the file was not loaded, without the line
 - Stores in global `config::MOSTRO_CONFIG` via `init_mostro_settings()`
 - Accessible via `Settings::get_*()` methods throughout application
 - Logs the node's pubkey (npub and hex) right after the keys load, before `Settings correctly loaded!`. Nothing is logged earlier on a normal start, so it is the first line of the log
