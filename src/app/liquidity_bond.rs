@@ -1365,8 +1365,10 @@ pub(crate) mod testing {
         /// Nodes the graph knows, with their public channels and capacity, set by a test.
         nodes: HashMap<String, (u32, u64)>,
         down: bool,
-        /// How long the node takes to make a hold invoice.
-        slow: Duration,
+        /// How many seconds the node takes to make a hold invoice, to say where one stands and to
+        /// read its graph, and how many went by with that. No test really waits.
+        slow: u64,
+        spent: u64,
         /// True when the node says it is not synced to chain and graph yet.
         unsynced: bool,
         /// True when settles are not answered, while everything else is.
@@ -1448,8 +1450,13 @@ pub(crate) mod testing {
             self.inner.lock().expect("node").unsynced = unsynced;
         }
 
-        pub(crate) fn set_slow(&self, slow: Duration) {
-            self.inner.lock().expect("node").slow = slow;
+        pub(crate) fn set_slow(&self, secs: u64) {
+            self.inner.lock().expect("node").slow = secs;
+        }
+
+        /// The seconds that went by while the node was asked something.
+        pub(crate) fn spent(&self) -> u64 {
+            self.inner.lock().expect("node").spent
         }
 
         pub(crate) fn set_down(&self, down: bool) {
@@ -1528,11 +1535,8 @@ pub(crate) mod testing {
         }
 
         async fn add_hold_invoice(&self, req: &HoldInvoiceRequest) -> Result<String, BackendError> {
-            let slow = self.inner.lock().expect("node").slow;
-            if !slow.is_zero() {
-                tokio::time::sleep(slow).await;
-            }
             let mut inner = self.inner.lock().expect("node");
+            inner.spent += inner.slow;
             if inner.down {
                 return Err(down());
             }
@@ -1546,7 +1550,8 @@ pub(crate) mod testing {
         }
 
         async fn hold_invoice_state(&self, payment_hash: &str) -> Result<HoldState, BackendError> {
-            let inner = self.inner.lock().expect("node");
+            let mut inner = self.inner.lock().expect("node");
+            inner.spent += inner.slow;
             if inner.down {
                 return Err(down());
             }
@@ -1668,7 +1673,8 @@ pub(crate) mod testing {
         }
 
         async fn graph_channels(&self, node: &str) -> Result<Vec<GraphChannel>, BackendError> {
-            let inner = self.inner.lock().expect("node");
+            let mut inner = self.inner.lock().expect("node");
+            inner.spent += inner.slow;
             if inner.down || inner.graph_fails_for.as_deref() == Some(node) {
                 return Err(down());
             }

@@ -856,7 +856,7 @@ async fn send_open(id: Uuid, ring: &Ring, members: &[Member]) -> Result<(), Most
 /// housekeeping job tries again, and it never fails the commit that led here.
 async fn bonding_step_now(pool: &SqlitePool, id: Uuid) {
     let step = match liquidity_bond::node().await {
-        Ok(node) => bonding_step(pool, &*node, id, now()).await,
+        Ok(node) => bonding_step(pool, &*node, id, &now).await,
         Err(e) => Err(e),
     };
     if let Err(e) = step {
@@ -864,7 +864,10 @@ async fn bonding_step_now(pool: &SqlitePool, id: Uuid) {
     }
 }
 
-/// Brings a ring that is collecting bonds forward at `now`:
+/// The time in unix seconds, read anew at every call: a node may take long to answer.
+type Clock<'a> = &'a (dyn Fn() -> u64 + Sync);
+
+/// Brings a ring that is collecting bonds forward:
 ///
 /// 1. every member that has none yet gets a bond invoice, while there is still time to pay;
 /// 2. the node is asked which bonds are locked;
@@ -879,7 +882,7 @@ async fn bonding_step(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
     id: Uuid,
-    now: u64,
+    clock: Clock<'_>,
 ) -> Result<(), MostroError> {
     let Some(row) = offer_by_id(pool, id).await? else {
         return Ok(());
@@ -897,11 +900,10 @@ async fn bonding_step(
         .iter()
         .map(|bond| u64::try_from(bond.created_at).unwrap_or(0))
         .min()
-        .unwrap_or(now);
+        .unwrap_or_else(clock);
     let halfway = window_end.saturating_sub(ring.terms.open_window_secs.div_ceil(2));
     let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(halfway);
-    let begun = std::time::Instant::now();
-    if now < pay_by {
+    if clock() < pay_by {
         let description = format!("bipnip ring bond {}", &ring_id[..16]);
         for member in &members {
             if had
@@ -912,7 +914,7 @@ async fn bonding_step(
             }
             // The invoices before this one took their time, and the time to pay ends for all of
             // them at once.
-            let now = now.saturating_add(begun.elapsed().as_secs());
+            let now = clock();
             if now >= pay_by {
                 break;
             }
@@ -942,7 +944,9 @@ async fn bonding_step(
         }
     }
 
+    let asked = clock();
     let bonds = liquidity_bond::refresh(pool, node, RING, id).await?;
+    let seen = clock();
     let all_locked = bonds.len() == members.len()
         && bonds
             .iter()
@@ -950,7 +954,6 @@ async fn bonding_step(
     // Only if they were seen in time: when the node could not be asked for longer than that, the
     // members have lost part of the half they open in. The ring is canceled below, and the bonds
     // go back.
-    let seen = now.saturating_add(begun.elapsed().as_secs());
     if all_locked && seen < window_end && seen <= pay_by.saturating_add(BONDS_SEEN_LATE_SECS) {
         for (place, member) in members.iter().enumerate() {
             let next = &members[(place + 1) % members.len()];
@@ -967,16 +970,21 @@ async fn bonding_step(
                 .ok_or_else(|| broken("a member of a bonded ring has no bond"))?;
             liquidity_bond::note_graph_before(pool, bond.id, &before).await?;
         }
-        if advance(pool, id, &[BONDING], OPEN).await? {
-            send_open(id, &ring, &members).await?;
+        // The graph may have taken what was left of a short window.
+        if clock() < window_end {
+            if advance(pool, id, &[BONDING], OPEN).await? {
+                send_open(id, &ring, &members).await?;
+            }
+            return Ok(());
         }
-        return Ok(());
     }
 
     let gone = bonds.iter().any(|bond| {
         bond.state != liquidity_bond::REQUESTED && bond.state != liquidity_bond::LOCKED
     });
-    if (now >= pay_by || gone) && advance(pool, id, &[BONDING], CANCELED).await? {
+    // All locked by now means too late. A bond that is not was asked for once the time to pay was
+    // over, or it may have been paid since: then the next pass looks again.
+    if (all_locked || gone || asked >= pay_by) && advance(pool, id, &[BONDING], CANCELED).await? {
         liquidity_bond::release_all(pool, node, RING, id).await?;
         for member in &members {
             tell(&member.trade_pubkey, None, id, Action::Canceled, None).await?;
@@ -1627,8 +1635,9 @@ where
 async fn bond_pass(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
-    now: u64,
+    clock: Clock<'_>,
 ) -> Result<(), MostroError> {
+    let now = clock();
     // `created_at <= now` is always true; it is there for the helper's last bind.
     let bonding = ids(
         pool,
@@ -1645,7 +1654,7 @@ async fn bond_pass(
         }
     };
     for id in bonding {
-        go_on(id, bonding_step(pool, node, id, now).await);
+        go_on(id, bonding_step(pool, node, id, clock).await);
     }
 
     let overdue = ids(
@@ -1745,7 +1754,7 @@ pub async fn bond_pass_now(ctx: &AppContext) {
         if let Err(e) = crate::app::lease::bond_pass(pool, &*node, now()).await {
             tracing::warn!("lease bonds: pass ended early ({e}); the next one continues");
         }
-        bond_pass(pool, &*node, now()).await
+        bond_pass(pool, &*node, &now).await
     };
     if let Err::<(), MostroError>(e) = pass.await {
         tracing::warn!("ring bonds: pass not completed ({e}); the next one continues");
@@ -2674,7 +2683,7 @@ mod tests {
 
     /// One pass over the bonds at `at`, on the simulated node every test shares.
     async fn bonds_pass(ctx: &AppContext, at: u64) {
-        bond_pass(ctx.pool(), &*testing::shared(), at)
+        bond_pass(ctx.pool(), &*testing::shared(), &|| at)
             .await
             .unwrap();
     }
@@ -2921,18 +2930,20 @@ mod tests {
     #[tokio::test]
     async fn a_node_that_is_slow_with_the_invoices_does_not_stretch_the_time_to_pay() {
         let ctx = ctx().await;
-        let node = testing::MockNode::new();
-        node.set_slow(std::time::Duration::from_millis(1_100));
         // So long before the time to pay is over: the second invoice is a second shorter, or is
         // not made any more.
         for (left, asked) in [(100, 2), (1, 1)] {
+            let node = testing::MockNode::new();
+            node.set_slow(1);
             let parties = [hurried(3_600), Party::new()];
             let (id, ring) = filled(&ctx, &parties).await;
             assert!(advance(ctx.pool(), id, &[COMMITTING], BONDING)
                 .await
                 .unwrap());
             let at = ring.created_at + 1_800 - left;
-            bonding_step(ctx.pool(), &*node, id, at).await.unwrap();
+            bonding_step(ctx.pool(), &*node, id, &|| at + node.spent())
+                .await
+                .unwrap();
             let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
                 .await
                 .unwrap();
@@ -3017,6 +3028,114 @@ mod tests {
         }
     }
 
+    /// A ring that leaves `window` to open in, with its invoices made on `node` and the first
+    /// `paid` of them paid. Returns the end of its time to pay as well.
+    async fn paid_on(
+        ctx: &AppContext,
+        node: &testing::MockNode,
+        window: u64,
+        paid: usize,
+    ) -> (Uuid, u64) {
+        let parties = [hurried(window), Party::new()];
+        let (id, ring) = filled(ctx, &parties).await;
+        // Not by a message each: the last one would make the invoices on the shared node.
+        for party in &parties {
+            let stored = sqlx::query(
+                "UPDATE ring_members SET commit_sig = ? WHERE ring_offer_id = ? AND identity = ?",
+            )
+            .bind(RingCommit::sign(&ring, &party.identity).signature)
+            .bind(id.to_string())
+            .bind(party.identity.public_key().to_hex())
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+            assert_eq!(stored.rows_affected(), 1);
+        }
+        assert!(advance(ctx.pool(), id, &[COMMITTING], BONDING)
+            .await
+            .unwrap());
+        bonding_step(ctx.pool(), node, id, &|| ring.created_at)
+            .await
+            .unwrap();
+        let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
+            .await
+            .unwrap();
+        assert_eq!(bonds.len(), 2);
+        for bond in &bonds[..paid] {
+            node.pay(&bond.payment_hash);
+        }
+        (id, ring.created_at + window / 2)
+    }
+
+    async fn states_of(ctx: &AppContext, id: Uuid) -> Vec<String> {
+        let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
+            .await
+            .unwrap();
+        bonds.into_iter().map(|bond| bond.state).collect()
+    }
+
+    /// The node takes `slow` seconds for each answer: two on the bonds, then two on the graph.
+    #[tokio::test]
+    async fn the_time_a_node_takes_to_answer_counts() {
+        let ctx = ctx().await;
+        for (window, from_pay_by, slow, paid, state) in [
+            // The bonds are seen locked 59 seconds after the time to pay, or 61.
+            (3_600, -1, 30, 2, OPEN),
+            (3_600, -1, 31, 2, CANCELED),
+            // The graph is read before the window ends, or as it ends.
+            (60, 15, 3, 2, OPEN),
+            (60, 14, 4, 2, CANCELED),
+            // One bond is not paid: that is final only if it was asked for after the time to pay.
+            (3_600, -1, 5, 1, BONDING),
+            (3_600, 0, 5, 1, CANCELED),
+        ] {
+            let case = format!("{from_pay_by} by {slow} of {window}");
+            let node = testing::MockNode::new();
+            let (id, pay_by) = paid_on(&ctx, &node, window, paid).await;
+            let at = pay_by.checked_add_signed(from_pay_by).unwrap();
+            node.set_slow(slow);
+            bonding_step(ctx.pool(), &*node, id, &|| at + node.spent())
+                .await
+                .unwrap();
+            assert_eq!(status(&ctx, id).await, state, "{case}");
+            let released = states_of(&ctx, id).await == [liquidity_bond::RELEASED; 2];
+            assert_eq!(released, state == CANCELED, "{case}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_time_one_ring_takes_counts_for_the_next_one_in_the_pass() {
+        let ctx = ctx().await;
+        let node = testing::MockNode::new();
+        let (one, pay_by) = paid_on(&ctx, &node, 3_600, 2).await;
+        let (two, _) = paid_on(&ctx, &node, 3_600, 2).await;
+        // Both have the same time to pay, however long it took to make them.
+        sqlx::query("UPDATE ring_offers SET window_ends_at = ?")
+            .bind((pay_by + 1_800) as i64)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+
+        // The first one's bonds are seen after 50 seconds, and the second one's after 90.
+        node.set_slow(10);
+        bond_pass(ctx.pool(), &*node, &|| pay_by + 30 + node.spent())
+            .await
+            .unwrap();
+        let mut both = Vec::new();
+        for id in [one, two] {
+            both.push((status(&ctx, id).await, states_of(&ctx, id).await));
+        }
+        both.sort();
+        let all = |state: &str| vec![state.to_string(); 2];
+        assert_eq!(
+            both,
+            [
+                (CANCELED.to_string(), all(liquidity_bond::RELEASED)),
+                (OPEN.to_string(), all(liquidity_bond::LOCKED)),
+            ]
+        );
+    }
+
     /// The passes before this one failed, because the node could not be asked.
     #[tokio::test]
     async fn a_node_away_past_the_time_to_pay_costs_the_ring_and_no_bond() {
@@ -3028,7 +3147,7 @@ mod tests {
             .await
             .unwrap());
         let pay_by = ring.created_at + 1_800;
-        bonding_step(ctx.pool(), &*node, id, pay_by - 100)
+        bonding_step(ctx.pool(), &*node, id, &|| pay_by - 100)
             .await
             .unwrap();
         let bonds = liquidity_bond::of_order(ctx.pool(), RING, id)
@@ -3041,12 +3160,12 @@ mod tests {
 
         node.set_down(true);
         for late in [1, 600] {
-            let step = bonding_step(ctx.pool(), &*node, id, pay_by + late).await;
+            let step = bonding_step(ctx.pool(), &*node, id, &|| pay_by + late).await;
             assert!(step.is_err());
             assert_eq!(status(&ctx, id).await, BONDING);
         }
         node.set_down(false);
-        bonding_step(ctx.pool(), &*node, id, pay_by + 610)
+        bonding_step(ctx.pool(), &*node, id, &|| pay_by + 610)
             .await
             .unwrap();
         assert_eq!(status(&ctx, id).await, CANCELED);
@@ -3138,7 +3257,7 @@ mod tests {
         // A node that says it is not synced yet: nothing is decided, the ring stays open.
         let lagging = MockNode::new();
         lagging.set_unsynced(true);
-        bond_pass(ctx.pool(), &*lagging, end)
+        bond_pass(ctx.pool(), &*lagging, &|| end)
             .await
             .expect("a pass that waits");
         assert_eq!(status(&ctx, id).await, OPEN);
@@ -3151,7 +3270,7 @@ mod tests {
         // goes back; the two that need the graph stay locked and the ring stays open.
         let blind = MockNode::new();
         blind.set_down(true);
-        assert!(bond_pass(ctx.pool(), &*blind, end).await.is_err());
+        assert!(bond_pass(ctx.pool(), &*blind, &|| end).await.is_err());
         assert_eq!(status(&ctx, id).await, OPEN);
         assert_eq!(
             bond_states(&ctx, id, &parties, &ring).await,
@@ -3354,7 +3473,7 @@ mod tests {
             let end = ring.window_ends_at();
             let unsure = MockNode::new();
             unsure.set_settle_unanswered(true);
-            bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+            bond_pass(ctx.pool(), &*unsure, &|| end).await.unwrap();
             pass_at(&ctx, end).await;
             assert_eq!(status(&ctx, id).await, OPEN);
             assert_eq!(a.count(Action::RingClosed).await, 0);
@@ -3403,12 +3522,12 @@ mod tests {
         assert!(settled);
         let unsure = MockNode::new();
         unsure.set_settle_unanswered(true);
-        bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+        bond_pass(ctx.pool(), &*unsure, &|| end).await.unwrap();
         assert_eq!(status(&ctx, id).await, OPEN);
 
         // The ring stays open for longer than a claim may take: b could not claim until now.
         let late = end + BOND_CLAIM_WINDOW_SECS + 1;
-        bond_pass(ctx.pool(), &*unsure, late).await.unwrap();
+        bond_pass(ctx.pool(), &*unsure, &|| late).await.unwrap();
         assert_eq!(status(&ctx, id).await, OPEN);
         let taken = vec![liquidity_bond::SLASHED; 2];
         assert_eq!(bond_states(&ctx, id, &parties, &ring).await, taken);
@@ -3476,7 +3595,7 @@ mod tests {
         let end = ring.window_ends_at();
         let unsure = MockNode::new();
         unsure.set_settle_unanswered(true);
-        bond_pass(ctx.pool(), &*unsure, end).await.unwrap();
+        bond_pass(ctx.pool(), &*unsure, &|| end).await.unwrap();
         let confirmation = Some(edge(&ring, 2));
         let late = a
             .send(&ctx, Some(id), Action::RingEdgeVerified, confirmation)
@@ -3548,13 +3667,13 @@ mod tests {
         let unsure = MockNode::new();
         unsure.set_settle_unanswered(true);
         unsure.set_graph_fails_for(&blind_to);
-        assert!(bond_pass(ctx.pool(), &*unsure, end).await.is_err());
+        assert!(bond_pass(ctx.pool(), &*unsure, &|| end).await.is_err());
         let taken = vec![liquidity_bond::SLASHED; 2];
         assert_eq!(bond_states(&ctx, id, &parties, &ring).await, taken);
 
         // The node answers them, while it still cannot judge the first ring.
         testing::shared().set_graph_fails_for(&blind_to);
-        assert!(bond_pass(ctx.pool(), &*testing::shared(), end)
+        assert!(bond_pass(ctx.pool(), &*testing::shared(), &|| end)
             .await
             .is_err());
         pass_at(&ctx, end).await;
