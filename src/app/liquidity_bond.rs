@@ -1041,19 +1041,23 @@ fn after_look<'a>(
             && says.nostr_pubkey == own.nostr_pubkey
             && says.network == own.network
     };
-    // Of two bindings of one second the last one counts below. That is to be the one against us:
-    // members' agents hold their payments then.
-    let mut held: Vec<_> = held.iter().collect();
-    held.sort_by_key(|signed| !binds_us(signed));
-    let newest_of = |all: Vec<&'a SignedStatement>| latest_for_node(&own.node_pubkey, all, now);
+    let newest_of = |all: Vec<&'a SignedStatement>| {
+        let newest = latest_for_node(&own.node_pubkey, all.iter().copied(), now)?;
+        // Of several of one second the one against us counts, whichever `latest_for_node` picks:
+        // an agent with an older version of it may pick another one and hold its payments.
+        let against_us = all.into_iter().find(|signed| {
+            signed.statement.created_at == newest.statement.created_at && !binds_us(signed)
+        });
+        Some(against_us.unwrap_or(newest))
+    };
 
-    let all = std::iter::once(ours).chain(held.iter().copied()).collect();
+    let all = std::iter::once(ours).chain(held).collect();
     match newest_of(all).filter(|newest| !binds_us(newest)) {
         Some(newest) if now > newest.statement.created_at => AfterLook::Renew(newest),
         // Dated ahead of our clock: a new one would lose to it. A later look can do it.
         Some(_) => AfterLook::Leave,
         // Ours stands. Members' agents must also find it: they see only what the relays hold.
-        None => match newest_of(held) {
+        None => match newest_of(held.iter().collect()) {
             Some(shown) if binds_us(shown) => AfterLook::Leave,
             // Not a new one: its date would outrank a revocation we could not read.
             _ => AfterLook::SendAgain,
@@ -2388,10 +2392,6 @@ mod tests {
         let ahead = says(Bind, Regtest, &them, look + 300).await;
         assert_eq!(decide(&[&ours, &ahead], look), ("leave", 0));
         assert_eq!(decide(&[&ours, &ahead], look + 600), ("renew", look + 300));
-        // One of the same second counts against us, in whatever order they come.
-        let theirs_too = says(Bind, Regtest, &them, t).await;
-        assert_eq!(decide(&[&ours, &theirs_too], look), ("renew", t));
-        assert_eq!(decide(&[&theirs_too, &ours], look), ("renew", t));
 
         // A revocation since our first binding, of whichever key and whatever came after it.
         let revoked = says(Revoke, Regtest, &us, t + 80).await;
@@ -2416,6 +2416,46 @@ mod tests {
             ),
             AfterLook::Stop(&revoked_before)
         );
+    }
+
+    #[tokio::test]
+    async fn a_binding_of_the_same_second_counts_against_us_whichever_ranks_higher() {
+        let node = MockNode::new();
+        let t = now();
+        let mut keys = [Keys::generate(), Keys::generate()];
+        keys.sort_by_key(|keys| keys.public_key().to_hex());
+        let [low, high] = &keys;
+        let bind = |network, of: &Keys| {
+            let (node, of) = (node.clone(), of.clone());
+            async move {
+                let event = word(&node, BindingAction::Bind, network, (&of, &of), t).await;
+                SignedStatement::from_event(&event).unwrap()
+            }
+        };
+
+        // `latest_for_node` ranks these by key, then by network: ours is once below, once above.
+        let (regtest, signet) = (Network::Regtest, Network::Signet);
+        for (ours, other) in [
+            ((regtest, low), (regtest, high)),
+            ((regtest, high), (regtest, low)),
+            ((regtest, low), (signet, low)),
+            ((signet, low), (regtest, low)),
+        ] {
+            let ours = bind(ours.0, ours.1).await;
+            let other = bind(other.0, other.1).await;
+            for held in [
+                vec![ours.clone(), other.clone()],
+                vec![other.clone(), ours.clone()],
+                vec![other.clone()],
+            ] {
+                assert_eq!(
+                    after_look(Some(&held), &ours, t, t + 600),
+                    AfterLook::Renew(&other)
+                );
+                // A new one dated this same second would not settle it.
+                assert_eq!(after_look(Some(&held), &ours, t, t), AfterLook::Leave);
+            }
+        }
     }
 
     async fn client_of(urls: &[nostr_sdk::prelude::RelayUrl]) -> Client {
