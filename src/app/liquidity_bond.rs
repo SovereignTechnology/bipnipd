@@ -1092,7 +1092,8 @@ async fn binding_statements(
 /// be read as far back as needed.
 ///
 /// Anyone can publish events that name the node, and a relay gives its newest ones first and only
-/// so many at a time. So this reads on until what is left is older than a statement that checks.
+/// so many at a time. So this reads on until what is left is older than a statement that checks,
+/// or a revocation is found.
 async fn statements_on(
     relay: &nostr_sdk::prelude::Relay,
     node: &secp256k1::PublicKey,
@@ -1128,10 +1129,13 @@ async fn statements_on(
         let short = events.len() < BINDING_PAGE;
         let dates = events.iter().map(|event| event.created_at.as_secs());
         let oldest = dates.min().unwrap_or(until);
-        if held
-            .iter()
-            .any(|signed| short || signed.statement.created_at > oldest)
-        {
+        // Nothing left to read outranks one of these: it is older, or as old as a revocation,
+        // which wins its second. So a flood in that second cannot hide the revocation.
+        if held.iter().any(|signed| {
+            short
+                || signed.statement.created_at > oldest
+                || signed.statement.action == BindingAction::Revoke
+        }) {
             return Some(held);
         }
         if oldest >= until {
@@ -2851,6 +2855,31 @@ mod tests {
             .publish(BindingAction::Bind, (&other, &other), 650)
             .await;
         bound.step(1_200).await.unwrap();
+        assert_eq!(bound.own.event, sent);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_counts_on_a_relay_that_cannot_be_read_to_the_end() {
+        let mut bound = Bound::new().await;
+        let (other, stranger) = (Keys::generate(), Keys::generate());
+        let ours = bound.keys.clone();
+        // Its second fills all that the relay gives for one request.
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 500)
+            .await;
+        for _ in 1..BINDING_PAGE {
+            bound.publish_noise(500).await;
+        }
+        // Another relay shows only what would call for a new binding.
+        let second = relay().await;
+        let (by, at) = ((&other, &other), bound.start + 550);
+        let theirs = word(&bound.node, BindingAction::Bind, Network::Regtest, by, at).await;
+        second.add_event(theirs).await.unwrap();
+        bound.client = client_of(&[bound.relay.url().await, second.url().await]).await;
+
+        let sent = bound.own.event.clone();
+        bound.step(600).await.unwrap();
+        assert!(bound.own.revoked);
         assert_eq!(bound.own.event, sent);
     }
 
