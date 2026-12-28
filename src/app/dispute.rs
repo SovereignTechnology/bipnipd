@@ -11,7 +11,7 @@ use nostr_sdk::prelude::*;
 use std::str::FromStr;
 
 use mostro_core::db::Crud;
-use sqlx::{Pool, Sqlite};
+use sqlx::{Pool, Sqlite, SqliteConnection};
 use uuid::Uuid;
 
 /// Publishes a dispute event to the Nostr network.
@@ -280,22 +280,51 @@ pub async fn dispute_action(
     Ok(())
 }
 
-/// Closes a dispute once the order it belongs to has been resolved.
+/// Close the dispute with the solver's ruling: the last write of the transaction
+/// that moves the order and records the ruling. Closed before, it could not be
+/// taken over should the ruling have to be repeated. Closed after the commit only,
+/// a stop in between would leave it open: nothing closes it later, and any solver
+/// could still take it.
+///
+/// The ruling and the buyer's payout do not hang on this row, so its failure is
+/// only logged. One that undoes the whole transaction makes the commit fail.
+/// [`close_dispute_after_resolution`] publishes the end of the dispute after the
+/// commit, and tries the row again if it is still open.
+// Drop-when: MostroP2P/mostro#1086 (upstream then closes a dispute left open)
+pub(crate) async fn close_dispute_with_ruling(
+    conn: &mut SqliteConnection,
+    order_id: Uuid,
+    outcome: DisputeStatus,
+) {
+    let closed = sqlx::query("UPDATE disputes SET status = ? WHERE order_id = ?")
+        .bind(outcome.to_string())
+        .bind(order_id)
+        .execute(conn)
+        .await;
+    if let Err(e) = closed {
+        tracing::error!(%order_id, "could not close the dispute with its ruling: {e}");
+    }
+}
+
+/// Closes a dispute once the order it belongs to has been resolved. The row of a
+/// dispute a solver decided is closed already ([`close_dispute_with_ruling`]); then
+/// this publishes it.
 ///
 /// This is a best-effort operation: if the dispute update or event publishing fails,
 /// errors are logged but not propagated, since the primary order operation has already
 /// succeeded. That is also why the callers past an irreversible Lightning effect can
 /// use it — an early return there would strand the order's bonds and its payout.
-/// The solver is notified via DM after a user resolution. Admin settlement
-/// notifications are sent by the admin handler, not duplicated here.
+/// The solver is notified via DM after a user resolution. The notifications of
+/// an admin settle or cancel are sent by its handler, not duplicated here.
 ///
 /// # Arguments
 /// * `ctx` - Application context containing the database pool and Nostr client
 /// * `order` - The order associated with the dispute
 /// * `new_status` - The outcome being recorded: `Released` when the seller
 ///   releases, `CooperativelyCanceled` after a cooperative cancel, `Settled` when a
-///   solver admin-settles. The status is what distinguishes a resolution the
-///   users reached themselves from one a solver decided.
+///   solver admin-settles, `SellerRefunded` when one admin-cancels. The status is
+///   what distinguishes a resolution the users reached themselves from one a
+///   solver decided.
 /// * `my_keys` - Mostro's keys for signing the dispute event
 /// * `context` - Description of the resolution context for logging (e.g., "cooperative cancel")
 pub async fn close_dispute_after_resolution(
@@ -325,9 +354,14 @@ pub async fn close_dispute_after_resolution(
         // Clone solver_pubkey before update, as dispute.update() consumes the struct
         let solver_pubkey_opt = dispute.solver_pubkey.clone();
 
-        dispute.status = new_status.to_string();
-
-        if let Err(e) = dispute.update(pool).await {
+        // A solver's ruling has written the row already (`close_dispute_with_ruling`).
+        let written = if dispute.status == new_status.to_string() {
+            Ok(dispute)
+        } else {
+            dispute.status = new_status.to_string();
+            dispute.update(pool).await
+        };
+        if let Err(e) = written {
             tracing::error!(
                 "Failed to update dispute {} status after {}: {}",
                 dispute_id,
@@ -387,11 +421,11 @@ pub async fn close_dispute_after_resolution(
             // --- NOTIFY SOLVER ---
             let solver_action = match new_status {
                 DisputeStatus::CooperativelyCanceled => Some(Action::CooperativeCancelAccepted),
-                DisputeStatus::SellerRefunded => Some(Action::CooperativeCancelAccepted),
                 DisputeStatus::Released => Some(Action::Released),
-                DisputeStatus::Settled | DisputeStatus::Initiated | DisputeStatus::InProgress => {
-                    None
-                }
+                DisputeStatus::Settled
+                | DisputeStatus::SellerRefunded
+                | DisputeStatus::Initiated
+                | DisputeStatus::InProgress => None,
             };
 
             if let (Some(action), Some(pk_str)) = (solver_action, solver_pubkey_opt.as_ref()) {
@@ -1076,6 +1110,39 @@ mod tests {
             msg.get_inner_message_kind().payload,
             Some(Payload::Dispute(id, None)) if id == dispute.id
         ));
+    }
+
+    /// A solver's own cancel is answered by its handler, and it is no
+    /// cooperative cancel.
+    #[tokio::test]
+    async fn close_dispute_after_resolution_does_not_notify_the_solver_of_an_admin_cancel() {
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let seller = Keys::generate().public_key();
+        let solver = Keys::generate();
+
+        let mut order = create_order(Some(buyer), Some(seller), Status::Dispute);
+        order.seller_dispute = true;
+        let order = order.create(&pool).await.unwrap();
+
+        let mut dispute = Dispute::new(order.id, Status::Active.to_string());
+        dispute.solver_pubkey = Some(solver.public_key().to_string());
+        dispute.create(&pool).await.unwrap();
+
+        close_dispute_after_resolution(
+            &ctx,
+            &order,
+            DisputeStatus::SellerRefunded,
+            &Keys::generate(),
+            "admin cancel",
+        )
+        .await;
+
+        let dispute = find_dispute_by_order_id(&pool, order.id).await.unwrap();
+        assert_eq!(dispute.status, DisputeStatus::SellerRefunded.to_string());
+        let queue = MESSAGE_QUEUES.queue_order_msg.read().await;
+        assert!(queue.iter().all(|(_, dest)| *dest != solver.public_key()));
     }
 
     #[tokio::test]
