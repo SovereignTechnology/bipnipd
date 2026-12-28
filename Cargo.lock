@@ -2486,7 +2486,7 @@ dependencies = [
 [[package]]
 name = "mostro-core"
 version = "0.17.5"
-source = "git+https://github.com/SovereignTechnology/bipnip-core?rev=53931d2a22848e28a7f5a77e86c997231cf24ca9#53931d2a22848e28a7f5a77e86c997231cf24ca9"
+source = "git+https://github.com/SovereignTechnology/bipnip-core?rev=58de24af38e3fc0aaf0cb6c81b6f54d06d7719e9#58de24af38e3fc0aaf0cb6c81b6f54d06d7719e9"
 dependencies = [
  "bitcoin",
  "chrono",
