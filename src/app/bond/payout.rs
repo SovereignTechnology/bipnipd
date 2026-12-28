@@ -17,7 +17,7 @@
 //! ## Slashed HTLC already claimed
 //!
 //! The bond hold invoice is **settled at slash time** in
-//! [`super::slash::apply_bond_resolution`], not here. By the time this
+//! [`super::slash`], not here. By the time this
 //! module sees a `PendingPayout` row, the sats are already in Mostro's
 //! wallet — this scheduler only drives the counterparty payout
 //! (request bolt11 → `send_payment` → retries / forfeiture). Phase 3
@@ -44,7 +44,7 @@
 //! ## Recipient resolution
 //!
 //! The non-slashed counterparty is fixed at slash time in
-//! `bonds.payout_recipient` (by `slash_one` and the range slice-slash
+//! `bonds.payout_recipient` (by `record_slash` and the range slice-slash
 //! insert) while the order still names both sides, and the scheduler
 //! reads that column first. A waiting-state timeout clears the slashed
 //! taker's pubkeys from the order right after the slash, so a resolver
@@ -79,8 +79,8 @@ use crate::app::context::AppContext;
 use crate::config::settings::Settings;
 use crate::lightning::invoice::{decode_invoice, is_valid_bond_payout_invoice};
 use crate::lightning::{
-    claim_payout_slot, routing_fee_cap_sats, LndConnector, PayoutCaps, PayoutGateReason,
-    SlotVerdict,
+    claim_payout_slot, decode_hash32, routing_fee_cap_sats, LndConnector, PayoutCaps,
+    PayoutGateReason, SlotVerdict,
 };
 use crate::util::{bytes_to_string, enqueue_order_msg};
 
@@ -220,14 +220,15 @@ pub async fn run_bond_payout_cycle(
 /// [issue #750]: https://github.com/MostroP2P/mostro/issues/750
 /// Phase 6 — should the payout scheduler **skip** `bond` this tick because
 /// it is a child payout row (slice slash or maker refund) whose parent
-/// range bond is still `Locked`?
+/// range bond is not settled?
 ///
 /// The parent HTLC is settled only at range close
-/// (`resolve_range_maker_bond_at_close` → parent `Slashed`); until then the
-/// sats backing the child are not in Mostro's wallet, so the child must not
-/// request an invoice or attempt `send_payment`. A missing parent (should
-/// never happen) is treated as "skip" defensively. Non-child rows
-/// (`parent_bond_id IS NULL`) are never blocked.
+/// (`resolve_range_maker_bond_at_close` → parent `Slashed`); under any other
+/// parent state the sats backing the child are not in Mostro's wallet, so the
+/// child must not request an invoice or attempt `send_payment`. A missing
+/// parent (should never happen) is treated as "skip" defensively. Non-child
+/// rows (`parent_bond_id IS NULL`) are never blocked.
+// Drop-when: MostroP2P/mostro#1194 (together with `end_slice_of_released_parent`)
 async fn child_payout_blocked_by_locked_parent(
     pool: &Pool<Sqlite>,
     bond: &Bond,
@@ -236,7 +237,7 @@ async fn child_payout_blocked_by_locked_parent(
         return Ok(false);
     };
     match find_bond_by_id(pool, parent_id).await? {
-        Some(parent) => Ok(parent.state == BondState::Locked.to_string()),
+        Some(parent) => Ok(parent.state != BondState::Slashed.to_string()),
         None => {
             warn!(
                 bond_id = %bond.id,
@@ -248,6 +249,91 @@ async fn child_payout_blocked_by_locked_parent(
     }
 }
 
+/// End a slice slash whose parent bond went back to the maker: LND cancels an
+/// accepted hold invoice by itself shortly before its CLTV expiry, and a
+/// range can stay open that long. Nothing was claimed, so nothing is owed to
+/// the counterparty, as for a single bond whose settle came too late
+/// (`slash::abandon_pending_settle`). A row with a payment hash is not touched:
+/// see [`reconcile_unfunded_payment`].
+async fn end_slice_of_released_parent(pool: &Pool<Sqlite>, bond: &Bond) -> Result<(), MostroError> {
+    let ended = sqlx::query(
+        "UPDATE bonds \
+           SET state = ?, released_at = ?, slashed_at = NULL, slashed_reason = NULL, \
+               node_share_sats = NULL, payout_recipient = NULL \
+         WHERE id = ? AND state = ? AND payout_payment_hash IS NULL \
+           AND EXISTS ( \
+             SELECT 1 FROM bonds parent \
+             WHERE parent.id = bonds.parent_bond_id AND parent.state = ?)",
+    )
+    .bind(BondState::Released.to_string())
+    .bind(Utc::now().timestamp())
+    .bind(bond.id)
+    .bind(BondState::PendingPayout.to_string())
+    .bind(BondState::Released.to_string())
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    if ended.rows_affected() == 1 {
+        error!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            amount_sats = bond.amount_sats,
+            "bond payout: the parent bond was released before it was settled; the slice slash is lost"
+        );
+    }
+    Ok(())
+}
+
+/// Follow up the payment of a share whose parent bond is not settled. A version
+/// that did not look at the parent may have sent it, so the row follows what
+/// LND says about that payment (`status`), and nothing is ever sent from here:
+/// a failed payment is taken off the row, which can then end like any other
+/// ([`end_slice_of_released_parent`]).
+// Drop-when: MostroP2P/mostro#1194 (together with `end_slice_of_released_parent`)
+async fn reconcile_unfunded_payment(
+    pool: &Pool<Sqlite>,
+    bond: &Bond,
+    payment_hash: &str,
+    status: Result<Option<PaymentStatus>, MostroError>,
+) -> Result<(), MostroError> {
+    match status {
+        Ok(Some(PaymentStatus::Succeeded)) => {
+            error!(
+                bond_id = %bond.id,
+                order_id = %bond.order_id,
+                amount_sats = bond.amount_sats,
+                "bond payout: this share was paid although its parent bond was never settled; the node bore the cost"
+            );
+            return slash_after_success(pool, bond, counterparty_share_sats(bond)?).await;
+        }
+        Ok(Some(PaymentStatus::Failed)) => {
+            sqlx::query(
+                "UPDATE bonds SET payout_payment_hash = NULL, payout_sent_at = NULL \
+                 WHERE id = ? AND state = ? AND payout_payment_hash = ?",
+            )
+            .bind(bond.id)
+            .bind(BondState::PendingPayout.to_string())
+            .bind(payment_hash)
+            .execute(pool)
+            .await
+            .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+        }
+        Ok(Some(PaymentStatus::InFlight | PaymentStatus::Initiated)) => info!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            "bond payout: the parent bond is not settled, but this share has a payment in flight; deferring to next tick"
+        ),
+        // On every pass, until the operator has settled the row.
+        Ok(Some(PaymentStatus::Unknown) | None) | Err(_) => warn!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            lookup = ?status,
+            "bond payout: the parent bond is not settled, but this share has a payment that LND cannot tell us about; check whether it was paid"
+        ),
+    }
+    Ok(())
+}
+
 async fn process_one_bond(
     pool: &Pool<Sqlite>,
     ln_client: &mut LndConnector,
@@ -255,13 +341,19 @@ async fn process_one_bond(
     lnd_sync: &crate::app::health::lnd_sync::LndSyncState,
 ) -> Result<(), MostroError> {
     // Phase 6 — a child payout row (slice slash or maker refund) must not
-    // be driven while its parent range bond is still `Locked`: the parent
-    // HTLC has not been settled, so the sats are not yet in Mostro's wallet
-    // and there is nothing to pay out from. `resolve_range_maker_bond_at_close`
-    // settles the parent (→ `Slashed`) at range close, which unblocks every
-    // child row on the next scheduler tick. Skip silently until then.
+    // be driven before its parent range bond is settled: until then the sats
+    // are not in Mostro's wallet and there is nothing to pay out from.
+    // `resolve_range_maker_bond_at_close` settles the parent (→ `Slashed`) at
+    // range close, which unblocks every child row on the next scheduler tick.
+    // Skip silently until then, or end the row if that can no longer happen.
     if child_payout_blocked_by_locked_parent(pool, bond).await? {
-        return Ok(());
+        if let Some(hash) = bond.payout_payment_hash.as_deref() {
+            let status = ln_client
+                .lookup_payment_status(&decode_hash32("payout payment hash", hash)?)
+                .await;
+            reconcile_unfunded_payment(pool, bond, hash, status).await?;
+        }
+        return end_slice_of_released_parent(pool, bond).await;
     }
 
     let cfg = Settings::get_bond();
@@ -359,14 +451,17 @@ fn counterparty_share_sats(bond: &Bond) -> Result<i64, MostroError> {
 /// landed between this scheduler's `bond.payout_invoice.is_none()`
 /// snapshot and the UPDATE below, we must not flip the row to
 /// `Forfeited` and silently discard their bolt11 — on the next tick
-/// `pay_counterparty` will take over and route the funds.
+/// `pay_counterparty` will take over and route the funds. `slashed_at` must
+/// still be the one the deadline was judged by: a range close sets it anew.
 async fn forfeit_bond(pool: &Pool<Sqlite>, bond: &Bond) -> Result<(), MostroError> {
     let result = sqlx::query(
-        "UPDATE bonds SET state = ? WHERE id = ? AND state = ? AND payout_invoice IS NULL",
+        "UPDATE bonds SET state = ? \
+         WHERE id = ? AND state = ? AND payout_invoice IS NULL AND slashed_at IS ?",
     )
     .bind(BondState::Forfeited.to_string())
     .bind(bond.id)
     .bind(BondState::PendingPayout.to_string())
+    .bind(bond.slashed_at)
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
@@ -382,7 +477,7 @@ async fn forfeit_bond(pool: &Pool<Sqlite>, bond: &Bond) -> Result<(), MostroErro
         info!(
             bond_id = %bond.id,
             order_id = %bond.order_id,
-            "forfeit: counterparty invoice landed concurrently; payout will continue on next tick"
+            "forfeit: an invoice or a new claim window landed concurrently; payout will continue on next tick"
         );
     }
     Ok(())
@@ -2280,6 +2375,30 @@ mod tests {
         assert_eq!(after.0, BondState::Forfeited.to_string());
     }
 
+    /// A range close starts the claim window of its shares anew. A pass that
+    /// read the row before must not forfeit it on the old one.
+    #[tokio::test]
+    async fn forfeit_bond_skips_when_the_claim_window_started_anew() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        let now = Utc::now().timestamp();
+        let long_ago = now - 30 * 86_400;
+        let bond = pending_payout_bond(order_id, taker_pk(), 10_000, 5_000, long_ago, None, None);
+        let bond = create_bond(&pool, bond).await.unwrap();
+        sqlx::query("UPDATE bonds SET slashed_at = ? WHERE id = ?")
+            .bind(now)
+            .bind(bond.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        forfeit_bond(&pool, &bond).await.unwrap();
+
+        let after = find_bond_by_id(&pool, bond.id).await.unwrap().unwrap();
+        assert_eq!(after.state, BondState::PendingPayout.to_string());
+    }
+
     #[tokio::test]
     async fn forfeit_bond_skips_when_invoice_landed_concurrently() {
         // If a late `add_bond_invoice_action` persisted a `payout_invoice`
@@ -3498,6 +3617,131 @@ mod tests {
         assert!(child_payout_blocked_by_locked_parent(&pool, &child)
             .await
             .unwrap());
+    }
+
+    /// Only a settled parent (`Slashed`) puts the sats of its children into
+    /// our wallet; under any other state a payout would be our own money.
+    #[tokio::test]
+    async fn child_payout_needs_a_settled_parent() {
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        for (state, blocked) in [
+            (BondState::Requested, true),
+            (BondState::Locked, true),
+            (BondState::PendingSettle, true),
+            (BondState::Released, true),
+            (BondState::Slashed, false),
+        ] {
+            let mut parent =
+                Bond::new_requested(order_id, maker_pk().to_string(), BondRole::Maker, 1_000);
+            parent.state = state.to_string();
+            let parent = create_bond(&pool, parent).await.unwrap();
+            let mut child = pending_payout_bond(order_id, maker_pk(), 400, 0, 0, None, None);
+            child.parent_bond_id = Some(parent.id);
+            child.child_order_id = Some(order_id);
+            assert_eq!(
+                child_payout_blocked_by_locked_parent(&pool, &child)
+                    .await
+                    .unwrap(),
+                blocked,
+                "parent {state}"
+            );
+        }
+    }
+
+    /// LND canceled the parent HTLC before the range closed (CLTV expiry):
+    /// the maker has the whole bond back, so the recorded share is lost,
+    /// like a slash whose settle came too late. The row must end, unpaid.
+    #[tokio::test]
+    async fn child_of_a_released_parent_ends_unpaid() {
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        let mut parent =
+            Bond::new_requested(order_id, maker_pk().to_string(), BondRole::Maker, 1_000);
+        parent.state = BondState::Released.to_string();
+        let parent = create_bond(&pool, parent).await.unwrap();
+
+        let now = Utc::now().timestamp();
+        let child_of_parent = |payment_hash: Option<String>| {
+            let mut child = pending_payout_bond(order_id, maker_pk(), 400, 200, now, None, None);
+            child.parent_bond_id = Some(parent.id);
+            child.child_order_id = Some(Uuid::new_v4());
+            child.payout_recipient = Some(taker_pk().to_string());
+            child.payout_payment_hash = payment_hash;
+            child
+        };
+        let unpaid = create_bond(&pool, child_of_parent(None)).await.unwrap();
+        // A payment that may have gone out keeps the row: LND is not reachable
+        // here, so nobody knows.
+        let in_flight = create_bond(&pool, child_of_parent(Some("e".repeat(64))))
+            .await
+            .unwrap();
+
+        let mut ln = dead_lnd().await;
+        let lnd_sync = crate::app::health::lnd_sync::LndSyncState::new();
+        for child in [&unpaid, &in_flight] {
+            process_one_bond(&pool, &mut ln, child, &lnd_sync)
+                .await
+                .unwrap();
+        }
+
+        let unpaid = find_bond_by_id(&pool, unpaid.id).await.unwrap().unwrap();
+        assert_eq!(unpaid.state, BondState::Released.to_string());
+        assert!(unpaid.released_at.is_some());
+        assert_eq!(unpaid.slashed_reason, None);
+        assert_eq!(unpaid.node_share_sats, None);
+        assert_eq!(unpaid.payout_recipient, None);
+        let in_flight = find_bond_by_id(&pool, in_flight.id).await.unwrap().unwrap();
+        assert_eq!(in_flight.state, BondState::PendingPayout.to_string());
+    }
+
+    /// A version that did not look at the parent may have sent the payment of
+    /// such a share. The row follows what LND says about it.
+    #[tokio::test]
+    async fn the_payment_of_a_share_of_a_released_parent_is_followed_up() {
+        init_test_settings();
+        let pool = setup_pool().await;
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        let mut parent =
+            Bond::new_requested(order_id, maker_pk().to_string(), BondRole::Maker, 1_000);
+        parent.state = BondState::Released.to_string();
+        let parent = create_bond(&pool, parent).await.unwrap();
+        let now = Utc::now().timestamp();
+        let hash = "e".repeat(64);
+        let unreachable = MostroInternalErr(ServiceError::LnNodeError("unreachable".to_string()));
+
+        for (status, state, keeps_hash) in [
+            (Ok(Some(PaymentStatus::Succeeded)), BondState::Slashed, true),
+            (Ok(Some(PaymentStatus::Failed)), BondState::Released, false),
+            (
+                Ok(Some(PaymentStatus::InFlight)),
+                BondState::PendingPayout,
+                true,
+            ),
+            (Ok(None), BondState::PendingPayout, true),
+            (Err(unreachable), BondState::PendingPayout, true),
+        ] {
+            let case = format!("{status:?}");
+            let mut child = pending_payout_bond(order_id, maker_pk(), 400, 200, now, None, None);
+            child.parent_bond_id = Some(parent.id);
+            child.child_order_id = Some(Uuid::new_v4());
+            child.payout_recipient = Some(taker_pk().to_string());
+            child.payout_payment_hash = Some(hash.clone());
+            let child = create_bond(&pool, child).await.unwrap();
+
+            reconcile_unfunded_payment(&pool, &child, &hash, status)
+                .await
+                .unwrap();
+            end_slice_of_released_parent(&pool, &child).await.unwrap();
+
+            let after = find_bond_by_id(&pool, child.id).await.unwrap().unwrap();
+            assert_eq!(after.state, state.to_string(), "{case}");
+            assert_eq!(after.payout_payment_hash.is_some(), keeps_hash, "{case}");
+        }
     }
 
     #[tokio::test]

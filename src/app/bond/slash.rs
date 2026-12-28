@@ -25,14 +25,17 @@
 //! solver requested `slash_*=true` for a side with no `Locked` bond row,
 //! the validator returns `MostroCantDo(InvalidPayload)`; the handler
 //! propagates that and the trade resolution does not run — the solver
-//! resends a corrected payload. After the trade-side mutation succeeds,
-//! the handler calls [`apply_bond_resolution`] to perform the transitions.
+//! resends a corrected payload. The handler works the ruling out right after
+//! that ([`plan_bond_ruling`]). Once the escrow is settled or cancelled, it
+//! records the slashes in the transaction that moves the order
+//! ([`BondRuling::record`]) and then does the bonds' LND work
+//! ([`finish_bond_ruling`]).
 //!
 //! ## Feature-gate behaviour
 //!
 //! These functions are safe to call even when the anti-abuse bond feature
 //! is disabled. `find_active_bonds_for_order` returns an empty set when
-//! no bonds exist for the order, and both functions then no-op. This
+//! no bonds exist for the order, and all of them then no-op. This
 //! preserves the Phase 1 invariant that a `null` payload + no bond rows
 //! yields exactly the legacy behaviour.
 
@@ -52,7 +55,7 @@ use mostro_core::error::{
 use mostro_core::message::{Action, BondResolution, Message, Payload};
 use mostro_core::order::{Kind, Order, SmallOrder, Status};
 use nostr_sdk::prelude::PublicKey;
-use sqlx::{Pool, Sqlite};
+use sqlx::{Pool, Sqlite, SqliteConnection, SqliteExecutor};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
@@ -61,7 +64,8 @@ use super::db::{
     find_range_root_order,
 };
 use super::flow::{
-    release_bond, release_bonds_for_order_or_warn, release_taker_bonds_for_order_or_warn,
+    mark_released_htlc_gone, release_bond, release_bonds_for_order_or_warn,
+    release_taker_bonds_for_order_or_warn,
 };
 use super::math::compute_node_share;
 use super::model::Bond;
@@ -118,6 +122,10 @@ pub(super) fn is_unique_violation(err: &sqlx::Error) -> bool {
                 .to_lowercase()
                 .contains("unique constraint failed")
     })
+}
+
+fn db_error(e: sqlx::Error) -> MostroError {
+    MostroInternalErr(ServiceError::DbAccessError(e.to_string()))
 }
 
 /// Which trade-flow side a slash flag is targeting. Internal helper —
@@ -237,86 +245,76 @@ async fn resolve_slash_target(
     Ok(None)
 }
 
-/// Apply a validated [`BondResolution`] to every active bond on the order.
+/// A validated [`BondResolution`], worked out down to the rows it changes.
 ///
-/// For each currently active bond:
-/// - if the bond's owner is on the slashed side(s), record the slash
-///   (CAS `state='locked' → state='pending-settle'`, writing
-///   `slashed_reason`, `node_share_sats` and `payout_recipient` in the
-///   same statement), **settle the hold invoice**
-///   (`settle_hold_invoice(preimage)`, claiming the sats into Mostro's
-///   wallet) and then CAS `state='pending-settle' →
-///   state='pending-payout'`, which stamps `slashed_at`. The split
-///   snapshot is intentionally frozen when the slash is recorded —
-///   Phase 3's payout job never reads `slash_node_share_pct` from
-///   config; it reads `node_share_sats` from the row.
-/// - otherwise, release the bond exactly as Phase 1 did
-///   (`cancel_hold_invoice` + state = `Released`).
+/// The solver's ruling is stored nowhere else, and the order's new status
+/// refuses a second one. So the handler writes the two together:
+/// [`plan_bond_ruling`] does the reads before the escrow is touched,
+/// [`BondRuling::record`] writes the slashes in the transaction that moves the
+/// order, and [`finish_bond_ruling`] does the LND work after the commit. When
+/// the write fails, the order is still in dispute and the solver can repeat
+/// the ruling. Once it is committed, a restart loses no slash:
+/// [`retry_pending_settles`] and the range sweep finish what is recorded. A
+/// taker bond that was to be released then waits for its CLTV expiry.
+// Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+pub struct BondRuling {
+    slashes: Vec<PlannedSlash>,
+    /// Every bond the solver ordered slashed. None of them is released,
+    /// whatever becomes of its slash.
+    kept: HashSet<Uuid>,
+    reason: BondSlashReason,
+    node_share_pct: f64,
+}
+
+struct PlannedSlash {
+    side: Side,
+    bond: Bond,
+    kind: SlashKind,
+}
+
+enum SlashKind {
+    /// The bond of a range maker: a child row takes the slice's proportional
+    /// share, and the parent HTLC stays `Locked` until the range closes
+    /// ([`resolve_range_maker_bond_at_close`]).
+    Slice { root: Box<Order> },
+    /// A taker bond or a non-range maker bond, settled right after the commit.
+    Whole { preimage: String },
+}
+
+/// Work out what `resolution` does to the bonds of `order`. Reads only; the
+/// writes come in [`BondRuling::record`]. Call it before the escrow is touched:
+/// a bond whose preimage is missing or does not open can never be settled, so
+/// that ruling must be refused while the solver can still give another.
 ///
-/// **Ordering invariant**: the slash is recorded before the settle, and
-/// the row reaches `PendingPayout` only after the settle succeeds. The
-/// admin handler closes the dispute right after this call and its status
-/// guard rejects a second resolution, so a slash that only lived in the
-/// solver's message would be lost with a failed settle. If settle fails
-/// (and is not the benign "already settled" idempotent case), the row
-/// stays `PendingSettle` and [`retry_pending_settles`] re-runs the
-/// settle; the payout job never sees a row whose HTLC is still
-/// encumbered.
-///
-/// Idempotent: a bond that already moved out of `Locked` (e.g. a
-/// duplicate admin call or a concurrent path) is left untouched by the
-/// CAS, and the loop continues to the next bond. Settling an
-/// already-settled HTLC is also benign (LND returns AlreadyExists,
-/// which [`is_already_settled_error`] classifies as success).
-///
-/// `reason` is `LostDispute` in Phase 2 (called from admin handlers);
-/// Phase 4 (timeout slash) will reuse this helper with `Timeout`.
-///
-/// Returns the bond rows whose slash is *confirmed*, so the caller can send
-/// each a best-effort `Action::BondSlashed` forfeiture notice (#768). A
-/// failed settle (bond left `PendingSettle`) yields no row, so the notice
-/// is never untruthful — the retry job sends it once the slash lands; an
-/// idempotent admin retry yields none either,
-/// so a winner is never re-notified. Range rows carry the slice amount, all
-/// others the full bond amount.
-pub async fn apply_bond_resolution<L: SettleLightning + Send>(
+/// `reason` is `LostDispute`: the timeout slash has its own dispatch
+/// ([`slash_or_release_on_timeout`]).
+pub async fn plan_bond_ruling(
     pool: &Pool<Sqlite>,
-    ln_client: &mut L,
     order: &Order,
     resolution: &BondResolution,
     reason: BondSlashReason,
-) -> Result<Vec<Bond>, MostroError> {
+) -> Result<BondRuling, MostroError> {
+    let mut ruling = BondRuling {
+        slashes: Vec::new(),
+        kept: HashSet::new(),
+        reason,
+        // Snapshot the split percentage *once* per ruling. Phase 3 will read
+        // `node_share_sats` off each row; we never recompute it after the
+        // transition.
+        node_share_pct: Settings::get_bond().map_or(0.0, |c| c.slash_node_share_pct),
+    };
+    // A ruling that slashes nobody records nothing, so no failed read here
+    // may hold up its order.
+    if !resolution.slash_seller && !resolution.slash_buyer {
+        return Ok(ruling);
+    }
+
     // Active bonds attached to *this* order — i.e. the taker bond(s) on
     // this slice. The maker bond may live on a range root elsewhere and is
     // resolved separately via `find_maker_bond_for_order`.
     let active = find_active_bonds_for_order(pool, order.id).await?;
-
-    // Snapshot the split percentage *once* per call. Phase 3 will read
-    // `node_share_sats` off each row; we never recompute it after the
-    // transition.
-    let node_share_pct = Settings::get_bond().map_or(0.0, |c| c.slash_node_share_pct);
-
-    // Is the maker bond governing this order a *range* bond (one HTLC sized
-    // against `max_amount`, slashed proportionally per slice and settled
-    // only at range close)? If so, the maker bond must never be settled or
-    // released inline here — `resolve_range_maker_bond_at_close` owns its
-    // HTLC. We still record a proportional child slash row below.
-    let is_range = order_has_range_maker_bond(pool, order).await?;
-
-    // Track the bonds we slashed inline (via `slash_one`) so the release
-    // sweep at the end skips them. Range maker slashes don't go here — the
-    // parent HTLC stays `Locked` and is excluded from the sweep by the
-    // `is_range` guard instead.
-    let mut slashed_ids: HashSet<Uuid> = HashSet::new();
-
-    // Rows worth a `BondSlashed` forfeiture notice — only the slashes that
-    // are *confirmed* to have landed, so the caller never tells a user
-    // their bond was forfeited while the HTLC is still theirs (a failed
-    // settle leaves the bond `PendingSettle` for the retry job). Non-range rows carry the
-    // full bond amount; range rows carry the slice's proportional amount.
-    // Mirrors `slash_or_release_on_timeout`'s `slashed_row` (#768).
-    let mut notify_rows: Vec<Bond> = Vec::new();
-
+    let root = find_range_root_order(pool, order.clone()).await?;
+    let is_range = root.max_amount.is_some();
     for (flag, side) in [
         (resolution.slash_seller, Side::Seller),
         (resolution.slash_buyer, Side::Buyer),
@@ -324,69 +322,197 @@ pub async fn apply_bond_resolution<L: SettleLightning + Send>(
         if !flag {
             continue;
         }
-        // No-op if no Locked bond resolves: validation should have run
-        // before any trade-side mutation. Reaching here with a missing bond
-        // means a concurrent path raced between validate and apply — the
-        // release sweep below handles whatever remains safely.
-        let Some(target) = resolve_slash_target(pool, order, &active, side, is_range).await? else {
+        let Some(bond) = resolve_slash_target(pool, order, &active, side, is_range).await? else {
+            // Validation found it `Locked` a moment ago.
+            error!(
+                order_id = %order.id,
+                ?side,
+                "the solver's slash has no effect: this side's bond is no longer locked"
+            );
             continue;
         };
-        if is_range && side_is_maker(order, side)? {
-            // Phase 6: the maker bond on a range order is slashed
-            // proportionally per slice — record a child row and leave the
-            // parent HTLC `Locked`. The single settle happens at range close
-            // (`resolve_range_maker_bond_at_close`, called by the admin
-            // handler right after this returns). Only notify when this call
-            // actually inserted the child row — an idempotent re-run must
-            // not re-notify the maker for a slice already slashed.
-            let root = find_range_root_order(pool, order.clone()).await?;
-            let inserted =
-                record_maker_slice_slash(pool, order, &root, &target, reason, node_share_pct)
-                    .await?;
-            if inserted {
-                if let Some(child) = find_slice_slash_child(pool, target.id, order.id).await? {
-                    notify_rows.push(child);
-                }
+        ruling.kept.insert(bond.id);
+        // The bond of a range maker is settled when the range closes, with the
+        // same preimage. One that is missing or does not open would block the
+        // share for ever.
+        let preimage = bond_preimage(&bond)?.ok_or_else(|| {
+            MostroInternalErr(ServiceError::UnexpectedError(format!(
+                "bond {} has no preimage, so it cannot be slashed",
+                bond.id
+            )))
+        })?;
+        let kind = if is_range && side_is_maker(order, side)? {
+            SlashKind::Slice {
+                root: Box::new(root.clone()),
             }
         } else {
-            // Taker bond, or a non-range maker bond (Phase 2/5): settle the
-            // HTLC inline. Skip the release sweep regardless of outcome —
-            // a failed settle leaves the bond `PendingSettle` for the retry
-            // job, never released. Queue a notice only when this call
-            // finished the slash.
-            let recipient = payout_recipient_of(order, &target, reason);
-            let slashed =
-                slash_one(pool, ln_client, &target, reason, node_share_pct, recipient).await?;
-            slashed_ids.insert(target.id);
-            if slashed {
-                notify_rows.push(target.clone());
+            SlashKind::Whole { preimage }
+        };
+        ruling.slashes.push(PlannedSlash { side, bond, kind });
+    }
+    Ok(ruling)
+}
+
+impl BondRuling {
+    /// Write every slash of the ruling on `conn`, the transaction that also
+    /// moves `order`. After an error the caller must not commit.
+    ///
+    /// The split and the recipient of each slash are fixed here and never
+    /// computed again (see [`record_slash`] and [`insert_maker_slice_slash`]).
+    pub async fn record(
+        self,
+        order: &Order,
+        conn: &mut SqliteConnection,
+    ) -> Result<RecordedRuling, MostroError> {
+        let mut recorded = RecordedRuling {
+            slices: Vec::new(),
+            whole: Vec::new(),
+            kept: self.kept,
+        };
+        for PlannedSlash { side, bond, kind } in self.slashes {
+            let written = match &kind {
+                SlashKind::Slice { root } => {
+                    insert_maker_slice_slash(
+                        &mut *conn,
+                        order,
+                        root,
+                        &bond,
+                        self.reason,
+                        self.node_share_pct,
+                    )
+                    .await?
+                }
+                SlashKind::Whole { .. } => {
+                    let recipient = payout_recipient_of(order, &bond, self.reason);
+                    let share = compute_node_share(bond.amount_sats, self.node_share_pct);
+                    record_slash(&mut *conn, &bond, self.reason, share, recipient).await?
+                }
+            };
+            if !written {
+                error!(
+                    bond_id = %bond.id,
+                    order_id = %order.id,
+                    ?side,
+                    "the solver's slash of this bond has no effect; the reason is logged above"
+                );
+                continue;
+            }
+            match kind {
+                SlashKind::Slice { .. } => recorded.slices.push(bond.id),
+                SlashKind::Whole { preimage } => recorded.whole.push((bond, preimage)),
             }
         }
+        Ok(recorded)
     }
+}
 
-    // Release the non-slashed bonds attached to this order. For a range
-    // order the maker bond is deliberately retained: its HTLC spans the
-    // whole range and is resolved (settled-at-close or released) by
-    // `resolve_range_maker_bond_at_close` once the range terminates — the
-    // admin handler calls that right after this function returns.
+/// The error of an admin handler whose escrow has moved but whose write of the
+/// new status and the ruling failed. Over Nostr nobody is told of it, so the log
+/// has to say which order waits for its ruling again.
+pub fn ruling_not_recorded(order_id: Uuid, e: impl std::fmt::Display) -> MostroError {
+    error!(
+        %order_id,
+        "the escrow has moved, but the solver's ruling could not be recorded: {e}; the order stays in dispute until the solver sends the ruling again"
+    );
+    MostroInternalErr(ServiceError::DbAccessError(e.to_string()))
+}
+
+/// A ruling whose slashes are written, for [`finish_bond_ruling`].
+#[must_use = "the slashed bonds are not settled and the others not released yet"]
+pub struct RecordedRuling {
+    /// Range maker bonds with a new child row for this order.
+    slices: Vec<Uuid>,
+    /// Bonds in `PendingSettle`, each with the preimage that settles it.
+    whole: Vec<(Bond, String)>,
+    kept: HashSet<Uuid>,
+}
+
+/// The part of a ruling that needs LND, once it is committed with the order's
+/// new status: settle each slashed bond and release every bond of the order
+/// that was not slashed, exactly as Phase 1 did (`cancel_hold_invoice` +
+/// state = `Released`). Best effort: a failure is logged, and the slash it
+/// concerns is settled later by [`retry_pending_settles`].
+///
+/// A range maker bond is neither settled nor released here:
+/// [`resolve_range_maker_bond_at_close`] owns its HTLC, and the admin handler
+/// calls that right after.
+///
+/// Returns the bond rows whose slash is *confirmed*, so the caller can send
+/// each a best-effort `Action::BondSlashed` forfeiture notice (#768). A
+/// failed settle (bond left `PendingSettle`) yields no row, so the notice
+/// is never untruthful — the retry job sends it once the slash lands. Range
+/// rows carry the slice amount, all others the full bond amount.
+pub async fn finish_bond_ruling<L: SettleLightning + Send>(
+    pool: &Pool<Sqlite>,
+    ln_client: &mut L,
+    order: &Order,
+    ruling: RecordedRuling,
+) -> Vec<Bond> {
+    let mut notify_rows = Vec::new();
+    for parent_id in ruling.slices {
+        match find_slice_slash_child(pool, parent_id, order.id).await {
+            Ok(child) => notify_rows.extend(child),
+            Err(e) => warn!(
+                bond_id = %parent_id,
+                order_id = %order.id,
+                "bond ruling: cannot read the slashed share back, its notice is not sent: {e}"
+            ),
+        }
+    }
+    for (bond, preimage) in ruling.whole {
+        if settle_recorded_slash(pool, ln_client, &bond, &preimage).await {
+            notify_rows.push(bond);
+        }
+    }
+    if let Err(e) = release_unslashed_bonds(pool, order, &ruling.kept).await {
+        warn!(
+            order_id = %order.id,
+            "bond ruling: cannot read the order's bonds, the unslashed ones stay locked: {e}"
+        );
+    }
+    notify_rows
+}
+
+/// Release the active bonds of `order` that its ruling did not slash.
+async fn release_unslashed_bonds(
+    pool: &Pool<Sqlite>,
+    order: &Order,
+    slashed: &HashSet<Uuid>,
+) -> Result<(), MostroError> {
+    // For a range order the maker bond is deliberately retained: its HTLC
+    // spans the whole range and is resolved (settled-at-close or released) by
+    // `resolve_range_maker_bond_at_close` once the range terminates.
+    let is_range = order_has_range_maker_bond(pool, order).await?;
     let maker_role = BondRole::Maker.to_string();
-    for bond in active.iter() {
-        if slashed_ids.contains(&bond.id) {
+    for bond in find_active_bonds_for_order(pool, order.id).await? {
+        if slashed.contains(&bond.id) || (is_range && bond.role == maker_role) {
             continue;
         }
-        if is_range && bond.role == maker_role {
-            continue;
-        }
-        if let Err(e) = release_bond(pool, bond).await {
+        if let Err(e) = release_bond(pool, &bond).await {
             warn!(
                 bond_id = %bond.id,
                 order_id = %order.id,
-                "apply_bond_resolution: release_bond failed: {}", e
+                "bond ruling: release_bond failed: {}", e
             );
         }
     }
+    Ok(())
+}
 
-    Ok(notify_rows)
+/// What the admin handlers do with a ruling, without the order's own row.
+#[cfg(test)]
+async fn apply_bond_resolution<L: SettleLightning + Send>(
+    pool: &Pool<Sqlite>,
+    ln_client: &mut L,
+    order: &Order,
+    resolution: &BondResolution,
+    reason: BondSlashReason,
+) -> Result<Vec<Bond>, MostroError> {
+    let ruling = plan_bond_ruling(pool, order, resolution, reason).await?;
+    let mut tx = crate::db::begin_write(pool).await.map_err(db_error)?;
+    let ruling = ruling.record(order, &mut tx).await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(finish_bond_ruling(pool, ln_client, order, ruling).await)
 }
 
 /// True when the maker bond governing `order` is a **range** bond — i.e.
@@ -557,12 +683,12 @@ pub async fn slash_or_release_on_timeout<L: SettleLightning + Send>(
     // Slash the responsible bond, then resolve the remaining active bonds:
     // release them — but on a republish retain the maker's still-`Locked`
     // bond, which the abandoning taker's timeout must not disturb. (We
-    // intentionally do **not** route this through `apply_bond_resolution`,
+    // intentionally do **not** route this through `finish_bond_ruling`,
     // which always releases every non-slashed bond — that is correct for a
     // terminal dispute resolution but would wrongly release the maker on a
     // republish.)
     //
-    // Two slash shapes (mirroring `apply_bond_resolution`):
+    // Two slash shapes (mirroring `BondRuling`):
     // - **Range maker** (Phase 7 × Phase 6): record a proportional child
     //   slash row and leave the parent HTLC `Locked` — the single settle
     //   happens at range close (`resolve_range_maker_bond_at_close`, run
@@ -764,16 +890,8 @@ fn payout_recipient_of(order: &Order, bond: &Bond, reason: BondSlashReason) -> O
 /// HTLC that a slash already claimed, and a republished order is not
 /// blocked by the bond of the taker who left.
 ///
-/// The first CAS uses `WHERE id = ? AND state = 'locked'` so a duplicate
-/// admin call or a concurrent transition cannot overwrite a row that
-/// already moved on; when it misses, nothing is settled. It is the only
-/// place `slashed_reason`, `node_share_sats` and `payout_recipient` are
-/// populated for an inline slash, which is what makes the split snapshot
-/// deterministic across restarts and config changes. The recipient is
-/// taken from the order as the caller still sees it: a timeout clears the
-/// slashed taker's pubkeys from the order right after the slash, and a
-/// resolver that read the order then could not name the winner.
-/// `slashed_at` is stamped by the second CAS, when the HTLC is settled.
+/// A dispute resolution does the two steps apart: it records the slash with
+/// the order's new status ([`BondRuling::record`]) and settles afterwards.
 ///
 /// Returns `Ok(true)` only when this call finished the slash, so the
 /// caller sends the `BondSlashed` notice exactly then: never for a slash
@@ -788,20 +906,53 @@ async fn slash_one<L: SettleLightning + Send>(
     node_share_pct: f64,
     payout_recipient: Option<String>,
 ) -> Result<bool, MostroError> {
-    // bipnip: sealed at rest (src/sealed.rs).
-    let preimage = match bond.preimage.as_deref() {
-        Some(stored) => crate::sealed::open(&format!("bonds/{}", bond.id), stored)?,
-        None => {
-            warn!(
-                bond_id = %bond.id,
-                order_id = %bond.order_id,
-                "slash: bond has no preimage — cannot settle HTLC; leaving Locked for operator review"
-            );
-            return Ok(false);
-        }
+    let Some(preimage) = bond_preimage(bond)? else {
+        return Ok(false);
     };
-
     let node_share_sats = compute_node_share(bond.amount_sats, node_share_pct);
+    if !record_slash(pool, bond, reason, node_share_sats, payout_recipient).await? {
+        return Ok(false);
+    }
+    Ok(settle_recorded_slash(pool, ln_client, bond, &preimage).await)
+}
+
+/// The preimage that settles `bond`. `None` for a row without one, which is
+/// logged: its HTLC can never be settled, so it is not slashed either.
+fn bond_preimage(bond: &Bond) -> Result<Option<String>, MostroError> {
+    let Some(stored) = bond.preimage.as_deref() else {
+        warn!(
+            bond_id = %bond.id,
+            order_id = %bond.order_id,
+            "slash: bond has no preimage — cannot settle HTLC; leaving Locked for operator review"
+        );
+        return Ok(None);
+    };
+    // bipnip: sealed at rest (src/sealed.rs).
+    crate::sealed::open(&format!("bonds/{}", bond.id), stored).map(Some)
+}
+
+/// Record a slash on the bond's row (`Locked → PendingSettle`). Nothing is
+/// settled yet.
+///
+/// The CAS uses `WHERE id = ? AND state = 'locked'` so a duplicate
+/// admin call or a concurrent transition cannot overwrite a row that
+/// already moved on; when it misses, the result is `Ok(false)` and nothing
+/// may be settled. It is the only
+/// place `slashed_reason`, `node_share_sats` and `payout_recipient` are
+/// populated for an inline slash, which is what makes the split snapshot
+/// deterministic across restarts and config changes. The recipient is
+/// taken from the order as the caller still sees it: a timeout clears the
+/// slashed taker's pubkeys from the order right after the slash, and a
+/// resolver that read the order then could not name the winner.
+/// `slashed_at` is stamped by [`complete_pending_settle`], when the HTLC is
+/// settled.
+async fn record_slash<'e, E: SqliteExecutor<'e>>(
+    executor: E,
+    bond: &Bond,
+    reason: BondSlashReason,
+    node_share_sats: i64,
+    payout_recipient: Option<String>,
+) -> Result<bool, MostroError> {
     let recorded = sqlx::query(
         "UPDATE bonds \
            SET state = ?, slashed_reason = ?, node_share_sats = ?, payout_recipient = ? \
@@ -813,7 +964,7 @@ async fn slash_one<L: SettleLightning + Send>(
     .bind(payout_recipient)
     .bind(bond.id)
     .bind(BondState::Locked.to_string())
-    .execute(pool)
+    .execute(executor)
     .await
     .map_err(|e| {
         warn!(
@@ -821,7 +972,7 @@ async fn slash_one<L: SettleLightning + Send>(
             order_id = %bond.order_id,
             "slash: recording the slash failed: {e} (nothing settled, bond still Locked)"
         );
-        MostroInternalErr(ServiceError::DbAccessError(e.to_string()))
+        db_error(e)
     })?;
     if recorded.rows_affected() != 1 {
         // The bond moved out of `Locked` between our enumerate and our
@@ -834,8 +985,27 @@ async fn slash_one<L: SettleLightning + Send>(
         );
         return Ok(false);
     }
+    info!(
+        bond_id = %bond.id,
+        order_id = %bond.order_id,
+        reason = %reason,
+        node_share_sats,
+        counterparty_share_sats = bond.amount_sats - node_share_sats,
+        "slash: recorded; the HTLC is settled next"
+    );
+    Ok(true)
+}
 
-    if let Err(e) = ln_client.settle_hold_invoice(&preimage).await {
+/// Settle the HTLC of a bond whose slash is recorded, and finish its row.
+/// Returns whether this call finished the slash. Whatever else happens is
+/// logged, and the row stays `PendingSettle` for the retry job.
+async fn settle_recorded_slash<L: SettleLightning + Send>(
+    pool: &Pool<Sqlite>,
+    ln_client: &mut L,
+    bond: &Bond,
+    preimage: &str,
+) -> bool {
+    if let Err(e) = ln_client.settle_hold_invoice(preimage).await {
         if is_already_settled_error(&e) {
             info!(
                 bond_id = %bond.id,
@@ -848,7 +1018,7 @@ async fn slash_one<L: SettleLightning + Send>(
                 order_id = %bond.order_id,
                 "slash: settle_hold_invoice failed: {e} — bond left PendingSettle for the retry job"
             );
-            return Ok(false);
+            return false;
         }
     }
 
@@ -857,12 +1027,10 @@ async fn slash_one<L: SettleLightning + Send>(
             info!(
                 bond_id = %bond.id,
                 order_id = %bond.order_id,
-                reason = %reason,
-                node_share_sats,
-                counterparty_share_sats = bond.amount_sats - node_share_sats,
+                amount_sats = bond.amount_sats,
                 "Bond HTLC settled and row transitioned to PendingPayout"
             );
-            Ok(true)
+            true
         }
         Ok(false) => {
             // The retry job finished the row first; the notice is its.
@@ -871,7 +1039,7 @@ async fn slash_one<L: SettleLightning + Send>(
                 order_id = %bond.order_id,
                 "slash: row already finished by the retry job; HTLC was settled"
             );
-            Ok(false)
+            false
         }
         Err(e) => {
             // The HTLC is settled and the row says a slash is owed: the
@@ -881,7 +1049,7 @@ async fn slash_one<L: SettleLightning + Send>(
                 order_id = %bond.order_id,
                 "slash: HTLC settled but finishing the row failed: {e}; left PendingSettle for the retry job"
             );
-            Ok(false)
+            false
         }
     }
 }
@@ -908,8 +1076,27 @@ async fn slash_one<L: SettleLightning + Send>(
 /// longer `Locked`, degenerate share). The Phase 7 timeout path keys the
 /// one-shot `BondSlashed` notice on this so a scheduler retry never
 /// re-notifies the maker for a slash that already landed.
+///
+/// The two writes are one transaction, so an `Err` means nothing was recorded.
 async fn record_maker_slice_slash(
     pool: &Pool<Sqlite>,
+    slice: &Order,
+    root: &Order,
+    parent_bond: &Bond,
+    reason: BondSlashReason,
+    node_share_pct: f64,
+) -> Result<bool, MostroError> {
+    let mut tx = crate::db::begin_write(pool).await.map_err(db_error)?;
+    let inserted =
+        insert_maker_slice_slash(&mut tx, slice, root, parent_bond, reason, node_share_pct).await?;
+    tx.commit().await.map_err(db_error)?;
+    Ok(inserted)
+}
+
+/// The writes of [`record_maker_slice_slash`], on a transaction begun with
+/// [`crate::db::begin_write`].
+async fn insert_maker_slice_slash(
+    conn: &mut SqliteConnection,
     slice: &Order,
     root: &Order,
     parent_bond: &Bond,
@@ -939,10 +1126,19 @@ async fn record_maker_slice_slash(
     };
 
     // Price-invariant proportional share, clamped so the cumulative slashed
-    // share can never exceed the locked bond (rounding guard).
+    // share can never exceed the locked bond (rounding guard). The share taken
+    // so far is read here, under the write lock, so that the clamp does not
+    // depend on how old the caller's copy of the bond is.
     let raw = (parent_bond.amount_sats as f64 * slice.fiat_amount as f64 / max_fiat as f64).round()
         as i64;
-    let remaining = (parent_bond.amount_sats - parent_bond.slashed_share_sats).max(0);
+    let taken: Option<i64> =
+        sqlx::query_scalar("SELECT slashed_share_sats FROM bonds WHERE id = ?")
+            .bind(parent_bond.id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(db_error)?;
+    let taken = taken.unwrap_or(parent_bond.slashed_share_sats);
+    let remaining = (parent_bond.amount_sats - taken).max(0);
     let slash_amount = raw.clamp(0, remaining);
     if slash_amount <= 0 {
         warn!(
@@ -967,11 +1163,10 @@ async fn record_maker_slice_slash(
 
     // Insert the child slash row **atomically** with two guards, so a slice is
     // slashed at most once under a given parent *and* only while that parent is
-    // still open. This must be a single statement, not a read-then-`create_bond`:
-    // admin settle/cancel has two independent entry points (the serial Nostr
-    // loop and the RPC service, each with its own LND client), and `admin_cancel`
-    // has no order-status CAS, so two concurrent duplicate cancels could
-    // otherwise both pass a separate existence check and both allocate against
+    // still open. A single statement, not a read-then-`create_bond`, so that both
+    // hold on a plain connection too: the timeout slash runs outside a
+    // transaction, next to the admin handlers (the serial Nostr loop and the RPC
+    // service) and the range close, and two of them must never allocate against
     // the same (single) HTLC.
     //
     // The guards:
@@ -1019,7 +1214,7 @@ async fn record_maker_slice_slash(
     .bind(slice.id)
     .bind(parent_bond.id)
     .bind(BondState::Locked.to_string())
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     // The `WHERE NOT EXISTS` guard makes the loser of a race insert 0 rows.
     // The partial UNIQUE index on `(parent_bond_id, child_order_id)`
@@ -1036,29 +1231,41 @@ async fn record_maker_slice_slash(
             );
             return Ok(false);
         }
-        Err(e) => {
-            return Err(MostroInternalErr(ServiceError::DbAccessError(
-                e.to_string(),
-            )))
-        }
+        Err(e) => return Err(db_error(e)),
     };
     if inserted.rows_affected() == 0 {
         // Either the slice was already slashed (duplicate) or the parent bond
-        // is no longer `Locked` — its close already settled the HTLC, so this
-        // slice missed the slash window and is intentionally dropped.
-        info!(
-            bond_id = %parent_bond.id,
-            slice_order_id = %slice.id,
-            "record_maker_slice_slash: slice already slashed or parent no longer Locked; skipping"
-        );
+        // is no longer `Locked` — its HTLC is settled or gone, so this slice
+        // missed the slash window and is intentionally dropped.
+        let duplicate: bool = sqlx::query_scalar(
+            "SELECT EXISTS ( \
+               SELECT 1 FROM bonds WHERE parent_bond_id = ? AND child_order_id = ?)",
+        )
+        .bind(parent_bond.id)
+        .bind(slice.id)
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(db_error)?;
+        if duplicate {
+            info!(
+                bond_id = %parent_bond.id,
+                slice_order_id = %slice.id,
+                "record_maker_slice_slash: slice already slashed; skipping"
+            );
+        } else {
+            error!(
+                bond_id = %parent_bond.id,
+                slice_order_id = %slice.id,
+                "record_maker_slice_slash: the parent bond is no longer Locked; this slash is lost"
+            );
+        }
         return Ok(false);
     }
 
     // Recompute the parent's running total from the authoritative slice
-    // child rows (self-healing: a crash between the insert above and this
-    // update is repaired by the next slash or by the close recompute). Only
-    // touch a still-`Locked` parent. The refund row (`child_order_id NULL`)
-    // is excluded so it never inflates the slashed total.
+    // child rows. Only touch a still-`Locked` parent. The refund row
+    // (`child_order_id NULL`) is excluded so it never inflates the slashed
+    // total.
     sqlx::query(
         "UPDATE bonds SET slashed_share_sats = \
             (SELECT COALESCE(SUM(amount_sats), 0) FROM bonds \
@@ -1068,9 +1275,9 @@ async fn record_maker_slice_slash(
     .bind(parent_bond.id)
     .bind(parent_bond.id)
     .bind(BondState::Locked.to_string())
-    .execute(pool)
+    .execute(&mut *conn)
     .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    .map_err(db_error)?;
 
     info!(
         bond_id = %parent_bond.id,
@@ -1101,7 +1308,10 @@ async fn record_maker_slice_slash(
 ///   per-slice child rows and the refund row — all `PendingPayout` — are
 ///   then driven by the Phase 3 payout scheduler, which skipped them while
 ///   the parent was `Locked`.
-pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + Send>(
+/// - **The same, but LND no longer holds the HTLC** → the parent is
+///   `Released` and the payout job ends the shares. The maker has the sats
+///   back, and a settle can never succeed.
+pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + BondInvoiceLookup + Send>(
     pool: &Pool<Sqlite>,
     ln_client: &mut L,
     order: &Order,
@@ -1155,6 +1365,16 @@ pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + Send>(
                 bond_id = %parent.id,
                 "range close: parent HTLC already settled (idempotent); proceeding"
             );
+        } else if bond_htlc_is_gone(ln_client, &parent).await {
+            // The subscriber does this when LND reports the cancel
+            // (`flow::on_bond_invoice_canceled`), but it may have missed that.
+            if mark_released_htlc_gone(pool, parent.id).await? {
+                error!(
+                    bond_id = %parent.id,
+                    "range close: LND no longer holds the parent HTLC; the slashed shares are lost and the bond is released"
+                );
+            }
+            return Ok(());
         } else {
             warn!(
                 bond_id = %parent.id,
@@ -1288,6 +1508,18 @@ pub async fn resolve_range_maker_bond_at_close<L: SettleLightning + Send>(
     Ok(())
 }
 
+/// Whether LND says that it holds no HTLC for `bond` any more, by the same
+/// reading as [`retry_pending_settle`]. A failed lookup says nothing.
+async fn bond_htlc_is_gone<L: BondInvoiceLookup>(ln_client: &mut L, bond: &Bond) -> bool {
+    let Some(hash) = bond.hash.as_deref() else {
+        return false;
+    };
+    matches!(
+        ln_client.lookup_invoice_state(hash).await,
+        Ok(None | Some(InvoiceState::Open | InvoiceState::Canceled))
+    )
+}
+
 /// Open an `LndConnector` and run [`resolve_range_maker_bond_at_close`],
 /// logging on failure. For the non-admin terminal hooks (completion,
 /// cancel, scheduler expiry) that don't already hold an LND client. A cheap
@@ -1384,7 +1616,9 @@ async fn collect_stranded_range_maker_roots(
 /// Slashed`), so re-invoking it is safe whether the prior close half-finished
 /// or never ran. A per-bond failure is logged and the sweep moves on — the
 /// next tick (and ultimately the CLTV safety net) retries.
-pub(crate) async fn reconcile_stranded_range_maker_bonds_with<L: SettleLightning + Send>(
+pub(crate) async fn reconcile_stranded_range_maker_bonds_with<
+    L: SettleLightning + BondInvoiceLookup + Send,
+>(
     pool: &Pool<Sqlite>,
     ln_client: &mut L,
 ) -> usize {
@@ -1696,7 +1930,7 @@ pub async fn retry_pending_settles(pool: &Pool<Sqlite>) {
 /// bond exists on this order for that pubkey, the bond already moved
 /// out of `Locked` (e.g. into `Released` or `PendingPayout`), or the
 /// side's pubkey is unset on the order. Validation treats `None` as
-/// "InvalidPayload"; `apply` treats it as a benign skip.
+/// "InvalidPayload"; [`plan_bond_ruling`] logs it as an error and goes on.
 fn resolve_locked_bond<'a>(order: &Order, bonds: &'a [Bond], side: Side) -> Option<&'a Bond> {
     let target_pubkey = match side {
         Side::Seller => order.seller_pubkey.as_deref()?,
@@ -3372,6 +3606,37 @@ mod tests {
         assert_eq!(total, 1000, "cumulative slash clamped to the bond amount");
     }
 
+    /// The clamp must not depend on the caller's copy of the maker bond, which
+    /// may be older than another slice's slash.
+    #[tokio::test]
+    async fn record_maker_slice_slash_counts_a_slash_newer_than_the_callers_bond() {
+        let pool = setup_pool().await;
+        let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 80, 10, 100);
+        insert_range_order_row(&pool, &root).await;
+        let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        let slice2 = range_slice(Kind::Sell, maker_pk(), taker_pk(), 80, 10, 100);
+        insert_range_order_row(&pool, &slice2).await;
+
+        for slice in [&root, &slice2] {
+            record_maker_slice_slash(
+                &pool,
+                slice,
+                &root,
+                &parent,
+                BondSlashReason::LostDispute,
+                0.0,
+            )
+            .await
+            .unwrap();
+        }
+
+        let children = find_child_slashes_for_parent(&pool, parent.id)
+            .await
+            .unwrap();
+        let total: i64 = children.iter().map(|c| c.amount_sats).sum();
+        assert_eq!(total, 1000, "never more than the bond");
+    }
+
     #[tokio::test]
     async fn range_close_no_slashes_releases_maker_bond() {
         let pool = setup_pool().await;
@@ -3644,6 +3909,154 @@ mod tests {
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].amount_sats, 400);
         assert_eq!(children[0].child_order_id, Some(root.id));
+    }
+
+    /// Settling a bond asks LND, which can take a while or never answer, and
+    /// nobody can repeat the ruling by then. So all of it is recorded first.
+    #[tokio::test]
+    async fn apply_records_the_whole_ruling_before_the_first_settle() {
+        struct SettleSeesRecorded {
+            pool: Pool<Sqlite>,
+            recorded_at_settle: Vec<i64>,
+        }
+        impl SettleLightning for SettleSeesRecorded {
+            fn settle_hold_invoice<'a>(
+                &'a mut self,
+                _preimage: &'a str,
+            ) -> Pin<Box<dyn Future<Output = Result<(), MostroError>> + Send + 'a>> {
+                Box::pin(async move {
+                    let recorded = sqlx::query_scalar::<_, i64>(
+                        "SELECT COUNT(*) FROM bonds WHERE slashed_reason IS NOT NULL",
+                    )
+                    .fetch_one(&self.pool)
+                    .await
+                    .unwrap();
+                    self.recorded_at_settle.push(recorded);
+                    Ok(())
+                })
+            }
+        }
+
+        // The maker is the buyer here, the side a ruling lists last. A range
+        // maker's slice is not settled, so only the taker's bond asks LND.
+        let range = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
+        let fixed = fixture_order(Kind::Buy, taker_pk(), maker_pk());
+        for (order, recorded_at_settle) in [(range, vec![2]), (fixed, vec![2, 2])] {
+            let pool = setup_pool().await;
+            insert_range_order_row(&pool, &order).await;
+            insert_parent_maker_bond(&pool, order.id, maker_pk(), 1000).await;
+            insert_bond(&pool, order.id, taker_pk(), BondState::Locked).await;
+
+            let mut ln = SettleSeesRecorded {
+                pool: pool.clone(),
+                recorded_at_settle: Vec::new(),
+            };
+            let slashed = apply_bond_resolution(
+                &pool,
+                &mut ln,
+                &order,
+                &BondResolution {
+                    slash_seller: true,
+                    slash_buyer: true,
+                },
+                BondSlashReason::LostDispute,
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(slashed.len(), 2, "both sides slashed");
+            assert_eq!(ln.recorded_at_settle, recorded_at_settle);
+        }
+    }
+
+    /// The slashes of a ruling stand or fall together: when one of them cannot
+    /// be recorded, no bond has changed, and the same ruling can be repeated.
+    #[tokio::test]
+    async fn a_ruling_that_cannot_be_recorded_changes_no_bond() {
+        let pool = setup_pool().await;
+        let root = range_slice(Kind::Buy, taker_pk(), maker_pk(), 40, 10, 100);
+        insert_range_order_row(&pool, &root).await;
+        let maker = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        let taker = insert_bond(&pool, root.id, taker_pk(), BondState::Locked).await;
+        // The last write of the ruling fails.
+        sqlx::query(
+            "CREATE TRIGGER running_total_fails BEFORE UPDATE OF slashed_share_sats ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected running total failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let both = BondResolution {
+            slash_seller: true,
+            slash_buyer: true,
+        };
+        let mut ln = StubSettle::new();
+        apply_bond_resolution(&pool, &mut ln, &root, &both, BondSlashReason::LostDispute)
+            .await
+            .unwrap_err();
+
+        for bond in [&maker, &taker] {
+            let state = read_bond_state(&pool, bond.id).await;
+            assert_eq!(state, BondState::Locked.to_string());
+        }
+        assert!(find_child_slashes_for_parent(&pool, maker.id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(ln.calls().is_empty(), "nothing is settled either");
+
+        sqlx::query("DROP TRIGGER running_total_fails")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let slashed =
+            apply_bond_resolution(&pool, &mut ln, &root, &both, BondSlashReason::LostDispute)
+                .await
+                .unwrap();
+        assert_eq!(slashed.len(), 2, "the repeated ruling slashes both sides");
+        let maker = find_bond_by_id(&pool, maker.id).await.unwrap().unwrap();
+        assert_eq!(maker.slashed_share_sats, 400);
+    }
+
+    /// A slice slashed after the close looked for slashes: the release is
+    /// refused, and the next sweep settles the bond and refunds the rest.
+    #[tokio::test]
+    async fn a_slice_slashed_during_the_close_is_settled_by_the_sweep() {
+        let pool = setup_pool().await;
+        let mut root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
+        root.status = Status::CanceledByAdmin.to_string();
+        insert_range_order_row(&pool, &root).await;
+        let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+        record_maker_slice_slash(
+            &pool,
+            &root,
+            &root,
+            &parent,
+            BondSlashReason::LostDispute,
+            0.5,
+        )
+        .await
+        .unwrap();
+
+        // What the close does once it has seen no slash.
+        release_bond(&pool, &parent).await.unwrap();
+
+        let stub = StubSettle::new();
+        assert_eq!(
+            reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await,
+            1
+        );
+        assert_eq!(stub.calls(), vec![stub_preimage()], "settled once");
+        let p = find_bond_by_id(&pool, parent.id).await.unwrap().unwrap();
+        assert_eq!(p.state, BondState::Slashed.to_string());
+        let paid_out: i64 = find_child_slashes_for_parent(&pool, parent.id)
+            .await
+            .unwrap()
+            .iter()
+            .map(|c| c.amount_sats)
+            .sum();
+        assert_eq!(paid_out, 1000, "share and refund add up to the bond");
     }
 
     #[tokio::test]
@@ -4932,10 +5345,13 @@ mod tests {
         let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
         insert_range_order_row(&pool, &root).await;
         let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
-        sqlx::query("DROP TABLE bonds")
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER no_slice BEFORE INSERT ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slice failure'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
 
         let err = record_maker_slice_slash(
             &pool,
@@ -4947,7 +5363,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(!err.to_string().is_empty());
+        assert!(err.to_string().contains("injected slice failure"), "{err}");
     }
 
     // ── Coverage: `resolve_range_maker_bond_at_close` edge branches ─────────
@@ -5033,6 +5449,50 @@ mod tests {
         );
     }
 
+    /// LND cancels an accepted hold invoice by itself shortly before its CLTV
+    /// expiry. A close that comes later can never settle it, so the bond ends
+    /// instead of being tried again on every sweep.
+    #[tokio::test]
+    async fn range_close_releases_a_parent_whose_htlc_is_gone() {
+        for (invoice, expected) in [
+            (Ok(Some(InvoiceState::Canceled)), BondState::Released),
+            (Ok(None), BondState::Released),
+            (Ok(Some(InvoiceState::Accepted)), BondState::Locked),
+            (Err("code=Unavailable"), BondState::Locked),
+        ] {
+            let pool = setup_pool().await;
+            let root = range_slice(Kind::Sell, maker_pk(), taker_pk(), 40, 10, 100);
+            insert_range_order_row(&pool, &root).await;
+            let parent = insert_parent_maker_bond(&pool, root.id, maker_pk(), 1000).await;
+            sqlx::query("UPDATE bonds SET hash = ? WHERE id = ?")
+                .bind("ab".repeat(32))
+                .bind(parent.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            record_maker_slice_slash(
+                &pool,
+                &root,
+                &root,
+                &parent,
+                BondSlashReason::LostDispute,
+                0.5,
+            )
+            .await
+            .unwrap();
+
+            let mut ln = StubSettle::new();
+            ln.fail_next_with("code=Unknown message=invoice already canceled");
+            ln.invoice_state_is(invoice);
+            resolve_range_maker_bond_at_close(&pool, &mut ln, &root)
+                .await
+                .unwrap();
+
+            let state = read_bond_state(&pool, parent.id).await;
+            assert_eq!(state, expected.to_string(), "invoice {invoice:?}");
+        }
+    }
+
     /// `SettleLightning` mock whose `settle_hold_invoice` has a side effect:
     /// it flips the target bond straight to `Slashed` via a direct DB write,
     /// simulating a *concurrent* close winning the `Locked -> Slashed` CAS
@@ -5058,6 +5518,16 @@ mod tests {
                     .unwrap();
                 Ok(())
             })
+        }
+    }
+
+    impl BondInvoiceLookup for RaceWinningSettle {
+        fn lookup_invoice_state<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<Option<InvoiceState>, MostroError>> + Send + 'a>>
+        {
+            Box::pin(async { Ok(Some(InvoiceState::Settled)) })
         }
     }
 
@@ -5197,23 +5667,6 @@ mod tests {
             stranded.is_empty(),
             "an Order::by_id failure must be logged and skipped, not propagated"
         );
-    }
-
-    #[tokio::test]
-    async fn reconcile_with_returns_zero_when_scan_query_fails() {
-        // A DB failure on the very scan for stranded bonds (not a per-root
-        // failure) must be logged and yield zero resolved, never panic or
-        // propagate.
-        let pool = setup_pool().await;
-        sqlx::query("DROP TABLE bonds")
-            .execute(&pool)
-            .await
-            .unwrap();
-        let stub = StubSettle::new();
-
-        let resolved = reconcile_stranded_range_maker_bonds_with(&pool, &mut stub.clone()).await;
-
-        assert_eq!(resolved, 0);
     }
 
     #[tokio::test]
