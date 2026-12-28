@@ -21,7 +21,7 @@ use fedimint_tonic_lnd::lnrpc::{
 use fedimint_tonic_lnd::routerrpc::{SendPaymentRequest, TrackPaymentRequest};
 use fedimint_tonic_lnd::Client;
 use mostro_core::prelude::*;
-use rand::{self, RngCore};
+use rand::Rng;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
@@ -618,7 +618,7 @@ impl LndConnector {
         cltv_delta: u32,
     ) -> Result<(AddHoldInvoiceResp, Vec<u8>, Vec<u8>), MostroError> {
         let mut preimage = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut preimage);
+        rand::rng().fill_bytes(&mut preimage);
         let hash = raw_sha256(preimage.to_vec());
 
         let invoice = AddHoldInvoiceRequest {
