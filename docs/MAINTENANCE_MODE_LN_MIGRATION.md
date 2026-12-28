@@ -292,7 +292,9 @@ constructor takes it (called from `main.rs`).
 
 The counters are one SQL function `drain_counters(pool) -> DrainCounters` in
 `src/app/maintenance.rs`, seven `SELECT COUNT(*)` statements using the
-predicates in §1.3 literally. `drained` is `A+B+C+D+E == 0`; `pending_orders`
+predicates in §1.3 literally: six in the function itself, and the one on
+`liquidity_bonds` in `liquidity_bond::open_count`
+(`src/app/liquidity_bond.rs`). `drained` is `A+B+C+D+E == 0`; `pending_orders`
 is reported but not part of `drained` because pending orders hold no escrow.
 
 **Authorisation.** The admin gRPC has no authentication interceptor today,
@@ -608,7 +610,12 @@ the ones the new node does not know as `released`, and the old node's HTLCs
 refund the payers at expiry. Two kinds need a look before that start:
 
 - `claimed`: the new node will pay them. Ask the recipient whether the old one
-  already did, and if so set the row to `paid`.
+  already did, and if so set the row to `paid`. If it did not, set `slashed_at`
+  to the present Unix time. The new node cannot pay an invoice that has expired
+  (`payout_expires_at`): the bond goes back to `slashed`, and its recipient has
+  seven days from `slashed_at` to send another one. If those are over already,
+  the bond is forfeited at once. The daemon does not tell the recipient that
+  another invoice is needed: do it yourself, as in step 4.
 - `slashed` with `node_done = 0`: the old node may have collected the bond
   without the daemon hearing of it. Ask the payer whether the payment went
   through; once its timeout has passed, the payer's node always knows. If it
@@ -622,9 +629,10 @@ refund the payers at expiry. Two kinds need a look before that start:
   above, and start it again.
 
 The daemon tells the seller of a lease that such a bond can be claimed, and the
-members of a ring when it closes. It tells nobody about a ring that was closed
-before (`ring_offers.status = 'partial'`): tell the recipient yourself, as in
-step 4.
+members of a ring when it closes. It tells nobody about a ring that is closed
+already when its bond can be claimed (`ring_offers.status = 'partial'`), also
+one that closed after the change of nodes and before you restored the bond:
+tell the recipient yourself, as in step 4.
 
 A daemon‑side `ForceCloseOrder` RPC that updates the row without a node call
 would make step 3 safer. It is deliberately **not** part of this spec; it can
