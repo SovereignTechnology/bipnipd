@@ -136,7 +136,8 @@ message DrainCounters {
   // C: dev-fee payouts claimed or in flight (marker set, not yet paid);
   // a merely unpaid dev fee is not node-bound and is not counted
   uint32 inflight_dev_fees = 3;
-  // D: bond hold invoices still open (requested / locked)
+  // D: bond hold invoices still open (requested / locked), and bonds on
+  // liquidity orders that still need the node
   uint32 open_bonds = 4;
   // E: slashed-bond payouts in flight (pending-payout + payout hash)
   uint32 pending_bond_payouts = 5;
