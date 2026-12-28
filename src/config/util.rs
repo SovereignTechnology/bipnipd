@@ -5,9 +5,9 @@
 use crate::cashu::mint_policy::normalize_mint_url;
 use crate::config::constants::{
     BOND_TRADE_MARGIN_BLOCKS, ENV_FILENAME, LND_DEFAULT_HOLD_EXPIRY_DELTA, MAX_BOND_CLTV_DELTA,
-    MAX_DEV_FEE_PERCENTAGE, MAX_MIN_ROUTING_FEE_SATS, MAX_REPUTATION_LIFETIME_SECONDS,
-    MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER, MIN_DEV_FEE_PERCENTAGE,
-    MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
+    MAX_DEV_FEE_PERCENTAGE, MAX_FEE_FRACTION, MAX_MIN_ROUTING_FEE_SATS,
+    MAX_REPUTATION_LIFETIME_SECONDS, MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER,
+    MIN_DEV_FEE_PERCENTAGE, MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
 };
 use crate::config::secret::read_nsec_env_var;
 use crate::config::wizard;
@@ -197,8 +197,9 @@ fn validate_routing_fee_settings(
 fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     let dev_fee = settings.mostro.dev_fee_percentage;
 
-    // Validate dev_fee_percentage range
-    if dev_fee < MIN_DEV_FEE_PERCENTAGE {
+    // Validate dev_fee_percentage range. NaN compares as neither below nor
+    // above, so it is asked for by name.
+    if dev_fee.is_nan() || dev_fee < MIN_DEV_FEE_PERCENTAGE {
         return Err(MostroInternalErr(ServiceError::IOError(format!(
             "dev_fee_percentage ({}) is below minimum ({})",
             dev_fee, MIN_DEV_FEE_PERCENTAGE
@@ -211,6 +212,15 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
             dev_fee, MAX_DEV_FEE_PERCENTAGE
         ))));
     }
+
+    let fee = settings.mostro.fee;
+    if !(0.0..=MAX_FEE_FRACTION).contains(&fee) {
+        return Err(MostroInternalErr(ServiceError::IOError(format!(
+            "fee ({fee}) must be between 0 and {MAX_FEE_FRACTION} (a fraction: 0.006 = 0.6%)"
+        ))));
+    }
+
+    validate_nonzero_settings(settings)?;
 
     validate_routing_fee_settings(&settings.mostro)?;
 
@@ -245,6 +255,44 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     validate_health_settings(&settings.health)?;
 
     Ok(())
+}
+
+/// Settings where 0 does not mean "off". A job with an interval of 0 loops
+/// without a pause, against the relays or the node. A claim window of 0 days
+/// forfeits a slashed bond to the node before its winner is asked for an
+/// invoice; it is checked while bonds are off too, because bonds slashed
+/// earlier are still paid out then.
+fn validate_nonzero_settings(settings: &Settings) -> Result<(), MostroError> {
+    let mostro = &settings.mostro;
+    let bond = settings.anti_abuse_bond.as_ref();
+    let values = [
+        (
+            "publish_relays_interval",
+            Some(mostro.publish_relays_interval),
+        ),
+        (
+            "publish_mostro_info_interval",
+            Some(mostro.publish_mostro_info_interval),
+        ),
+        (
+            "user_rates_sent_interval_seconds",
+            Some(mostro.user_rates_sent_interval_seconds),
+        ),
+        (
+            "lightning.payment_retries_interval",
+            Some(settings.lightning.payment_retries_interval),
+        ),
+        (
+            "anti_abuse_bond.payout_claim_window_days",
+            bond.map(|bond| bond.payout_claim_window_days),
+        ),
+    ];
+    match values.iter().find(|(_, value)| *value == Some(0)) {
+        Some((name, _)) => Err(MostroInternalErr(ServiceError::IOError(format!(
+            "{name} must be greater than 0"
+        )))),
+        None => Ok(()),
+    }
 }
 
 /// `[health]`: `lnd_unsynced_fail_after` must exceed the 60 s after which
@@ -1399,6 +1447,85 @@ mod startup_validation_tests {
         settings.mostro.dev_fee_percentage = MAX_DEV_FEE_PERCENTAGE + 0.01;
         let err = validate_mostro_settings(&settings).expect_err("above-max dev fee must fail");
         assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn a_dev_fee_that_is_not_a_number_is_rejected() {
+        // NaN is neither below the minimum nor above the maximum.
+        let mut settings = base_settings();
+        settings.mostro.dev_fee_percentage = f64::NAN;
+        let err = validate_mostro_settings(&settings).expect_err("NaN must fail");
+        assert!(
+            err.to_string().contains("dev_fee_percentage (NaN)"),
+            "unexpected message: {err}"
+        );
+    }
+
+    #[test]
+    fn a_fee_outside_its_range_is_rejected() {
+        let mut settings = base_settings();
+        // 0.6 is what an operator writes for 0.6%, and it takes 60%.
+        for fee in [0.6, 0.11, -0.01, f64::NAN, f64::INFINITY] {
+            settings.mostro.fee = fee;
+            let err = validate_mostro_settings(&settings).expect_err("the fee must fail");
+            assert!(
+                err.to_string()
+                    .contains(&format!("fee ({fee}) must be between 0 and 0.1")),
+                "unexpected message: {err}"
+            );
+        }
+        for fee in [0.0, 0.006, 0.01, 0.1] {
+            settings.mostro.fee = fee;
+            validate_mostro_settings(&settings).expect("an ordinary fee starts");
+        }
+    }
+
+    #[test]
+    fn a_zero_that_never_waits_is_rejected() {
+        // The shipped file starts, without a bond section.
+        let shipped: Settings = toml::from_str(include_str!("../../settings.tpl.toml")).unwrap();
+        assert!(shipped.anti_abuse_bond.is_none());
+        validate_mostro_settings(&shipped).expect("the shipped settings start");
+
+        type SetZero = fn(&mut Settings);
+        let cases: [(SetZero, &str); 5] = [
+            (
+                |s| s.mostro.publish_relays_interval = 0,
+                "publish_relays_interval",
+            ),
+            (
+                |s| s.mostro.publish_mostro_info_interval = 0,
+                "publish_mostro_info_interval",
+            ),
+            (
+                |s| s.mostro.user_rates_sent_interval_seconds = 0,
+                "user_rates_sent_interval_seconds",
+            ),
+            (
+                |s| s.lightning.payment_retries_interval = 0,
+                "lightning.payment_retries_interval",
+            ),
+            (
+                // Bonds are off here: payouts of bonds slashed before go on.
+                |s| {
+                    s.anti_abuse_bond = Some(AntiAbuseBondSettings {
+                        payout_claim_window_days: 0,
+                        ..Default::default()
+                    })
+                },
+                "anti_abuse_bond.payout_claim_window_days",
+            ),
+        ];
+        for (set_zero, name) in cases {
+            let mut settings = shipped.clone();
+            set_zero(&mut settings);
+            let err = validate_mostro_settings(&settings).expect_err(name);
+            assert!(
+                err.to_string()
+                    .contains(&format!("{name} must be greater than 0")),
+                "unexpected message: {err}"
+            );
+        }
     }
 
     #[test]
