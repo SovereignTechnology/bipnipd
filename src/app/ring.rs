@@ -493,7 +493,7 @@ async fn fix_roster(
     }
     // The generator is dropped before the next await: it must not cross one.
     {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         drawn.shuffle(&mut rng);
     }
     let seats = drawn.iter().map(|(_, _, seat)| seat.clone()).collect();

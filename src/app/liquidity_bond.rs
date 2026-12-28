@@ -412,9 +412,9 @@ async fn invoice_of(
 /// A fresh preimage and its payment hash, both in hex. The generator does not outlive the call.
 fn new_secret() -> (String, String) {
     use bitcoin::hex::DisplayHex;
-    use rand::RngCore;
+    use rand::Rng;
     let mut preimage = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut preimage);
+    rand::rng().fill_bytes(&mut preimage);
     let hash = sha256::Hash::hash(&preimage);
     (preimage.to_lower_hex_string(), hash.to_string())
 }
@@ -1434,6 +1434,20 @@ mod tests {
 
     fn owed_msat() -> u64 {
         payout_sat(BOND) * 1_000
+    }
+
+    #[test]
+    fn every_secret_is_new_and_opens_its_own_hash() {
+        use bitcoin::hex::FromHex;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let (preimage, hash) = new_secret();
+            let bytes = <[u8; 32]>::from_hex(&preimage).expect("32 bytes in hex");
+            assert_ne!(bytes, [0u8; 32]);
+            assert_eq!(sha256::Hash::hash(&bytes).to_string(), hash);
+            // A half that repeats means that the generator did not fill the whole buffer.
+            assert!(seen.insert(bytes[..16].to_vec()) && seen.insert(bytes[16..].to_vec()));
+        }
     }
 
     #[tokio::test]
