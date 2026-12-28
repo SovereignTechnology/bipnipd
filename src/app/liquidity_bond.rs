@@ -145,7 +145,7 @@ static SETTINGS: OnceLock<LiquiditySettings> = OnceLock::new();
 
 /// Reads the `[liquidity]` section out of the text of `settings.toml`.
 pub fn parse_settings(toml_text: &str) -> Result<LiquiditySettings, MostroError> {
-    let file: SettingsFile = crate::config::util::parse_settings_text(toml_text)
+    let file: SettingsFile = crate::config::util::parse_settings_text(toml_text, |_| {})
         .map_err(|e| MostroInternalErr(ServiceError::IOError(format!("[liquidity]: {e}"))))?;
     let settings = file.liquidity.unwrap_or_default();
     if !(60..=default_lease_bond_window_secs()).contains(&settings.lease_bond_window_secs) {

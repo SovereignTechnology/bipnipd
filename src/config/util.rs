@@ -57,7 +57,13 @@ fn load_env_file(settings_dir: &std::path::Path) {
 /// is wrong and why, never what stands there: the file holds the node's private
 /// key, and the message ends up on the terminal and in the journal. That rules
 /// out toml's own `Display` and `Debug`, which repeat the text.
-pub(crate) fn parse_settings_text<T: DeserializeOwned>(text: &str) -> Result<T, String> {
+///
+/// `ignored` gets the path of every key that `T` has no field for; a section it
+/// does not know comes as one key.
+pub(crate) fn parse_settings_text<T: DeserializeOwned>(
+    text: &str,
+    mut ignored: impl FnMut(&str),
+) -> Result<T, String> {
     let refusal = |span: Option<Range<usize>>, reason: String| {
         let Some(before) = span.and_then(|span| text.get(..span.start)) else {
             return format!("settings.toml: {reason}");
@@ -69,7 +75,11 @@ pub(crate) fn parse_settings_text<T: DeserializeOwned>(text: &str) -> Result<T, 
     // toml words a syntax error without the text it is about.
     let parsed =
         toml::Deserializer::parse(text).map_err(|e| refusal(e.span(), e.message().to_string()))?;
-    T::deserialize(parsed).map_err(|e| refusal(e.span(), reason_without_value(e.message())))
+    serde_ignored::deserialize(parsed, |path| {
+        // An optional section stands in the path as a key named `?`.
+        ignored(&path.to_string().replace(".?", ""))
+    })
+    .map_err(|e| refusal(e.span(), reason_without_value(e.message())))
 }
 
 /// Why a value was refused, without the value: serde quotes it (``invalid type:
@@ -95,11 +105,12 @@ fn reason_without_value(message: &str) -> String {
     }
 }
 
-/// Log the node's pubkey, then that the settings loaded, then a book window
-/// shorter than the default expiration ([`bond_book_window_warning`]).
-/// Nothing is logged before the settings on a normal start, so the node's
-/// identity is the first line: an operator can match the logs to the pubkey
-/// clients connect to. Called once the global settings are initialised.
+/// Log the node's pubkey, then that the settings loaded, then which bonds are
+/// on, then a book window shorter than the default expiration
+/// ([`bond_book_window_warning`]). Only warnings about the settings files come
+/// before that, so on a normal start the node's identity is the first line: an
+/// operator can match the logs to the pubkey clients connect to. Called once
+/// the global settings are initialised.
 fn log_settings_loaded() {
     if let Some(keys) = get_mostro_keys() {
         let pubkey = keys.public_key();
@@ -109,6 +120,12 @@ fn log_settings_loaded() {
         }
     }
     tracing::info!("Settings correctly loaded!");
+    let on_or_off = |on: bool| if on { "on" } else { "off" };
+    tracing::info!(
+        "Trade bonds: {}, liquidity bonds: {}",
+        on_or_off(Settings::is_bond_enabled()),
+        on_or_off(crate::app::liquidity_bond::settings().bonds)
+    );
     if let Some(warning) = bond_book_window_warning(
         Settings::get_bond(),
         Settings::get_ln(),
@@ -721,8 +738,16 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
     );
 
     // Parse TOML content
-    let mut settings: Settings = parse_settings_text(&contents)
-        .map_err(|reason| MostroInternalErr(ServiceError::IOError(reason)))?;
+    let mut settings: Settings = parse_settings_text(&contents, |key| {
+        // `[liquidity]` is not one of Mostro's sections; it is read below.
+        if key != "liquidity" {
+            tracing::warn!(
+                "settings.toml: `{key}` is not a setting of this version and has no effect. \
+                 Check how it is spelled, or remove it."
+            );
+        }
+    })
+    .map_err(|reason| MostroInternalErr(ServiceError::IOError(reason)))?;
 
     // bipnip: the `[liquidity]` section is read by the module that uses it.
     crate::app::liquidity_bond::load_settings(&contents)?;
@@ -924,6 +949,28 @@ mod tests {
         apply_nsec_env_override(&mut settings);
 
         assert_eq!(settings.nostr.nsec_privkey.expose_secret(), "nsec_from_env");
+    }
+
+    #[tokio::test]
+    async fn the_start_says_which_bonds_are_on() {
+        use crate::app::context::test_utils::{logged_on_this_thread, test_settings};
+        use crate::app::liquidity_bond;
+        let _ = crate::config::MOSTRO_CONFIG.set(test_settings());
+        // A test that loads a settings file can change the liquidity settings once, meanwhile.
+        let before = liquidity_bond::settings().bonds;
+        let (_, logs) = logged_on_this_thread(async { log_settings_loaded() }).await;
+        let after = liquidity_bond::settings().bonds;
+        let word = |on: bool| if on { "on" } else { "off" };
+        let trade = word(Settings::is_bond_enabled());
+        assert!(
+            [before, after]
+                .into_iter()
+                .any(|liquidity| logs.contains(&format!(
+                    "Trade bonds: {trade}, liquidity bonds: {}",
+                    word(liquidity)
+                ))),
+            "{logs}"
+        );
     }
 
     #[test]
@@ -2068,6 +2115,61 @@ mod init_configuration_file_tests {
                 shown.starts_with(&format!("settings.toml line {number}, column ")),
                 "{line}: {shown}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_section_or_key_is_reported_once_and_by_name_only() {
+        use crate::app::context::test_utils::logged_on_this_thread;
+        const SECRET: &str = "nsec1thismuststayunseen";
+        let dir = temp_config_dir("unknown-keys");
+        let config_path = Some(dir.to_string_lossy().into_owned());
+        // The dev fee ends the load, after the file has been read.
+        let shipped = include_str!("../../settings.tpl.toml")
+            .replace("dev_fee_percentage = ", "dev_fee_percentage = 99.0 # was: ");
+        let misspelt = format!(
+            "{}\n\
+             [liquidity]\n\
+             bonds = false\n\
+             [anti_abuse_bonds]\n\
+             enabled = true\n\
+             note = '{SECRET}'\n\
+             [anti_abuse_bond]\n\
+             slash_on_lost_dispute = true\n\
+             [price.providers.yadio]\n\
+             tokn = '{SECRET}'\n",
+            shipped.replace(
+                "[nostr]\n",
+                &format!("[nostr]\nnsec_privkye = '{SECRET}'\n")
+            ),
+        );
+        for (settings, unknown) in [
+            (shipped, vec![]),
+            (
+                misspelt,
+                vec![
+                    "nostr.nsec_privkye",
+                    "anti_abuse_bonds",
+                    // Retired: an old file that still has it goes on loading.
+                    "anti_abuse_bond.slash_on_lost_dispute",
+                    "price.providers.yadio.tokn",
+                ],
+            ),
+        ] {
+            std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
+            let (loaded, logs) =
+                logged_on_this_thread(async { init_configuration_file(config_path.clone()) }).await;
+            let refusal = loaded.expect_err("the dev fee must stop the load");
+            assert!(refusal.starts_with("dev_fee_percentage (99)"), "{refusal}");
+            for key in &unknown {
+                assert_eq!(
+                    logs.matches(&format!("`{key}`")).count(),
+                    1,
+                    "{key}: {logs}"
+                );
+            }
+            assert_eq!(logs.matches("WARN").count(), unknown.len(), "{logs}");
+            assert!(!logs.contains(SECRET), "{logs}");
         }
     }
 
