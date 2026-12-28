@@ -1,6 +1,6 @@
 use crate::app::bond::{self, BondSlashReason};
 use crate::app::context::AppContext;
-use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::dispute::{close_dispute_after_resolution, close_dispute_with_ruling};
 use crate::db::{
     ensure_dispute_finalize_permission, is_assigned_solver, is_dispute_taken_by_admin,
 };
@@ -10,9 +10,17 @@ use crate::util::{enqueue_order_msg, get_order, settle_seller_hold_invoice, upda
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::*;
 use std::str::FromStr;
+use std::time::Duration;
 use tracing::error;
 
 use super::release::do_payment;
+
+/// How long the solver's settle waits for LND. The scheduler may take an earlier
+/// release forward [`crate::scheduler::UNMARKED_CLAIM_GRACE_SECS`] after the ruling
+/// came in. A settle that is still waiting then would find the order closed
+/// without the ruling, so it gives up long before that.
+// Drop-when: 2027-03-01 (review: does upstream limit its settle calls by then?)
+const SETTLE_ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub async fn admin_settle_action(
     ctx: &AppContext,
@@ -109,6 +117,12 @@ async fn admin_settle_action_with_settle(
     // active bonds, slash none). See `docs/ANTI_ABUSE_BOND.md` §7.3.
     let bond_resolution = bond::extract_bond_resolution(&msg);
     bond::validate_bond_resolution(pool, &order, &bond_resolution).await?;
+    // The ruling is worked out here for the same reason: a read that fails, or
+    // a bond preimage that is missing or does not open, must stop it while
+    // nothing has moved.
+    let ruling =
+        bond::plan_bond_ruling(pool, &order, &bond_resolution, BondSlashReason::LostDispute)
+            .await?;
 
     // Refuse ambiguous initiator flags *before* the settle (#805, same class
     // as the fix applied to `admin_cancel`). `settle_seller_hold_invoice` is
@@ -135,23 +149,35 @@ async fn admin_settle_action_with_settle(
         }
     }
 
+    // A release of this order that was handed back must not go ahead of the
+    // ruling once the escrow is settled. Its claim is kept for the case that the
+    // settle below lands without an answer, or that the daemon stops before the
+    // ruling is written: then the scheduler still sees to the buyer's payout.
+    if !crate::db::take_over_release_claim(pool, order.id).await? {
+        return Err(MostroCantDo(CantDoReason::InvalidOrderStatus));
+    }
+
     // Settle seller hold invoice. Still aborts, because on the failures that
     // actually happen here — LND unreachable, invoice in the wrong state —
     // nothing has moved and the order stays `Dispute` for a retry. Not a
     // guarantee: an RPC timeout on a settle LND did apply returns `Err` with the
-    // escrow already gone, and the retry then meets "invoice already settled",
-    // which this path does not tolerate. Tracked in #809.
-    settle(event, ln_client, &order)
+    // escrow already gone. The retry goes on then, because
+    // `settle_seller_hold_invoice` accepts an escrow that is already settled.
+    tokio::time::timeout(SETTLE_ANSWER_TIMEOUT, settle(event, ln_client, &order))
         .await
-        .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e.to_string())))?;
+        .map_err(|_| "LND did not answer the settle in time".to_string())
+        .and_then(|settled| settled.map_err(|e| e.to_string()))
+        .map_err(|e| MostroInternalErr(ServiceError::LnNodeError(e)))?;
 
     // ---- Past this point the escrow has moved. ----
     //
-    // The `Dispute` guard above rejects a retry, so an early return here has no
-    // path back: it strands every `Locked` bond on the order and skips the
-    // buyer's payout. Every step from the dispute close onwards therefore logs
-    // its failure and carries on. Two exits remain before the dispute close, the
-    // event update and the status write, and each says why it stays.
+    // Until the new status is written the order is still in dispute, and the
+    // same ruling can be sent again. Two exits remain up to there, the event
+    // update and that write, and each says why it stays. Afterwards the `Dispute`
+    // guard above rejects a retry, so an early return has no path back: it
+    // strands every `Locked` bond on the order and skips the buyer's payout.
+    // Every step from the dispute close onwards therefore logs its failure and
+    // carries on.
 
     // `?` survives here only because this cannot fail for `SettledHoldInvoice`:
     // `create_status_tags` has no arm for it, so `order_to_tags` returns `None`
@@ -164,35 +190,63 @@ async fn admin_settle_action_with_settle(
     // Persist the status change to DB before calling do_payment (same reason as
     // release_action). `?` stays: without this write `claim_order_payout` cannot
     // claim (it requires `settled-hold-invoice`), so carrying on would not pay
-    // the buyer anyway, and the solver is better told.
-    let result = sqlx::query(
-        "UPDATE orders SET status = ?, event_id = ?, hold_settled_at = ? \
-             WHERE id = ? AND status = ?",
-    )
-    .bind(&order_updated.status)
-    .bind(&order_updated.event_id)
-    .bind(chrono::Utc::now().timestamp())
-    .bind(order_updated.id)
-    .bind(Status::Dispute.to_string())
-    .execute(pool)
-    .await
-    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
-
-    // A miss means another path owns the transition and completes the payout —
-    // but not the solver's `BondResolution`: `release_action` releases the taker
-    // bonds rather than applying the ruling. Pre-existing, out of scope here.
-    if result.rows_affected() == 0 {
-        tracing::warn!(
-            "Order {} not transitioned to settled-hold-invoice: status changed concurrently",
-            order_updated.id
-        );
-        return Ok(());
+    // the buyer anyway.
+    //
+    // The solver's ruling is stored nowhere else, and the new status refuses a
+    // second one. So its slashes are written with the status, all or nothing:
+    // after an error here the order is still in dispute, and the same ruling
+    // can be sent again.
+    // Drop-when: 2027-03-01 (review: does upstream write the two together by then?)
+    let db_error = |e: sqlx::Error| MostroInternalErr(ServiceError::DbAccessError(e.to_string()));
+    let written: Result<_, MostroError> = async {
+        let mut tx = crate::db::begin_write(pool).await.map_err(db_error)?;
+        let result = sqlx::query(
+            "UPDATE orders SET status = ?, event_id = ?, hold_settled_at = ? \
+                 WHERE id = ? AND status = ?",
+        )
+        .bind(&order_updated.status)
+        .bind(&order_updated.event_id)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(order_updated.id)
+        .bind(Status::Dispute.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(db_error)?;
+        if result.rows_affected() == 0 {
+            return Ok(None);
+        }
+        let ruling = ruling.record(&order_updated, &mut tx).await?;
+        close_dispute_with_ruling(&mut tx, order_updated.id, DisputeStatus::Settled).await;
+        tx.commit().await.map_err(db_error)?;
+        Ok(Some(ruling))
     }
+    .await;
+    let ruling = match written {
+        Ok(Some(ruling)) => ruling,
+        // Another path closed the order meanwhile, and sees to its payout. Nothing of
+        // this ruling is written, and it cannot be sent again.
+        Ok(None) => {
+            error!(
+                order_id = %order_updated.id,
+                "admin_settle: the order left the dispute before the solver's ruling could be recorded; an operator has to look at its bonds"
+            );
+            return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+        }
+        Err(e) => {
+            // The escrow is settled, so an earlier release would now go forward.
+            if let Err(e) = crate::db::withdraw_release_claim(pool, order_updated.id).await {
+                error!(
+                    order_id = %order_updated.id,
+                    "admin_settle: could not withdraw the claim of an earlier release; it may close the order without the ruling: {e}"
+                );
+            }
+            return Err(bond::ruling_not_recorded(order_updated.id, e));
+        }
+    };
 
-    // Close the dispute row and publish its resolution. Best effort by
-    // construction: the helper logs each failure instead of returning, which is
-    // what this position past the settle requires. A failed row write leaves
-    // the dispute open with nothing to close it later: #1086.
+    // Publish the end of the dispute. Best effort by construction: the helper
+    // logs each failure instead of returning, which is what this position past
+    // the settle requires.
     close_dispute_after_resolution(
         ctx,
         &order_updated,
@@ -240,43 +294,25 @@ async fn admin_settle_action_with_settle(
             ),
         }
     }
-    // Phase 2: apply the solver's `BondResolution` (release-by-default
-    // when absent, otherwise slash the flagged sides). Slashed bonds
-    // have their hold invoices settled immediately; the recipient
-    // payout (asking the winning counterparty for a bolt11,
-    // `send_payment`, retries, forfeiture on the long-stop window) is
-    // still Phase 3's job.
+    // Phase 2: the part of the solver's `BondResolution` that needs LND.
+    // The slashed bonds are recorded by now and have their hold invoices
+    // settled immediately; every other bond is released (all of them when
+    // the payload is absent). The recipient payout (asking the winning
+    // counterparty for a bolt11, `send_payment`, retries, forfeiture on
+    // the long-stop window) is still Phase 3's job.
     // #768: notify each slashed party with a best-effort `BondSlashed`
     // forfeiture notice, mirroring the timeout-slash path. Only confirmed
     // slashes are returned, so a dropped settle never produces an untruthful
-    // notice and an idempotent retry never re-notifies.
-    match bond::apply_bond_resolution(
-        pool,
-        ln_client,
-        &order_updated,
-        &bond_resolution,
-        BondSlashReason::LostDispute,
-    )
-    .await
-    {
-        Ok(slashed_rows) => {
-            for slashed in &slashed_rows {
-                bond::notify_bond_slashed(&order_updated, slashed).await;
-            }
-        }
-        Err(e) => {
-            tracing::warn!(
-                order_id = %order_updated.id,
-                "admin_settle: bond resolution apply failed: {}", e
-            );
-        }
+    // notice.
+    for slashed in bond::finish_bond_ruling(pool, ln_client, &order_updated, ruling).await {
+        bond::notify_bond_slashed(&order_updated, &slashed).await;
     }
 
     // Phase 6: a dispute resolution ends the range (no remainder is
     // republished), so resolve the maker bond at close — settle the parent
     // HTLC once and refund the unslashed remainder if any slice was slashed,
     // otherwise release. A no-op for non-range maker bonds (already handled
-    // inline by `apply_bond_resolution`) and for orders with no maker bond.
+    // inline by `finish_bond_ruling`) and for orders with no maker bond.
     if let Err(e) = bond::resolve_range_maker_bond_at_close(pool, ln_client, &order_updated).await {
         tracing::warn!(
             order_id = %order_updated.id,
@@ -292,6 +328,7 @@ async fn admin_settle_action_with_settle(
 #[cfg(test)]
 mod handler_tests {
     use super::*;
+    use crate::app::bond::{Bond, BondRole, BondState};
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::lightning::LndConnector;
     use sqlx::SqlitePool;
@@ -734,6 +771,403 @@ mod handler_tests {
                 "hold_settled_at must be written at settle time: {settled_at:?}"
             );
         }
+    }
+
+    /// A sell range whose maker (the seller) and taker both have a bond locked.
+    /// No hash: releasing one needs no LND.
+    async fn disputed_range_with_bonds(
+        pool: &SqlitePool,
+        seller: PublicKey,
+        buyer: PublicKey,
+    ) -> (Order, Bond, Bond) {
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        order.amount = 0;
+        order.fiat_amount = 40;
+        order.min_amount = Some(10);
+        order.max_amount = Some(100);
+        let order = order.create(pool).await.unwrap();
+        let mut bonds = Vec::new();
+        for (party, role) in [(seller, BondRole::Maker), (buyer, BondRole::Taker)] {
+            let mut bond = Bond::new_requested(order.id, party.to_string(), role, 1_000);
+            bond.state = BondState::Locked.to_string();
+            bond.preimage = Some("ab".repeat(32));
+            bonds.push(bond::db::create_bond(pool, bond).await.unwrap());
+        }
+        let taker = bonds.pop().unwrap();
+        (order, bonds.pop().unwrap(), taker)
+    }
+
+    fn ruling(order_id: uuid::Uuid, slash_seller: bool, slash_buyer: bool) -> Message {
+        Message::new_order(
+            Some(order_id),
+            Some(1),
+            None,
+            Action::AdminSettle,
+            Some(Payload::BondResolution(BondResolution {
+                slash_seller,
+                slash_buyer,
+            })),
+        )
+    }
+
+    async fn state_of(pool: &SqlitePool, bond: &Bond) -> String {
+        let bond = Bond::by_id(pool, bond.id).await.unwrap().unwrap();
+        bond.state
+    }
+
+    /// The same rule as in `admin_cancel`: a slash that cannot be written keeps
+    /// the order in dispute, so the solver can repeat the ruling.
+    #[tokio::test]
+    async fn a_slash_that_cannot_be_recorded_leaves_the_order_in_dispute() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER no_slash BEFORE UPDATE OF slashed_reason ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slash failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        for bond in [&maker, &taker] {
+            let state = state_of(ctx.pool(), bond).await;
+            assert_eq!(state, BondState::Locked.to_string());
+        }
+    }
+
+    /// The same rule as in `admin_cancel`: the dispute closes in the write that
+    /// records the ruling.
+    #[tokio::test]
+    async fn the_dispute_closes_in_the_write_that_records_the_ruling() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER no_close BEFORE UPDATE ON disputes \
+             BEGIN SELECT RAISE(ROLLBACK, 'injected dispute failure'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await;
+
+        assert!(result.is_err(), "the solver must not be told it is done");
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::Locked.to_string());
+    }
+
+    /// Whether the scheduler takes a release of this order forward once its grace
+    /// time is over and LND shows the escrow settled.
+    async fn is_left_to_the_scheduler(pool: &SqlitePool, order_id: uuid::Uuid) -> bool {
+        let found = crate::db::find_unmarked_release_claims(pool, -1)
+            .await
+            .unwrap();
+        found.iter().any(|order| order.id == order_id)
+    }
+
+    /// The seller's release out of this dispute hung, and the scheduler handed it
+    /// back. Then the solver's settle gets no answer. It may have landed, or that
+    /// of the release, so the buyer's payout must still have somebody to see to it.
+    #[tokio::test]
+    async fn a_settle_that_fails_leaves_an_earlier_release_to_the_scheduler() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, _) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let event = admin_event(admin.public_key());
+        for released in [true, false] {
+            sqlx::query(
+                "UPDATE orders SET release_claimed_at = ?, release_prior_status = 'dispute'",
+            )
+            .bind(released.then_some(1))
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+
+            let failed = admin_settle_action_with_settle(
+                &ctx,
+                ruling(order.id, false, true),
+                &event,
+                &admin,
+                &mut ln,
+                async |_, _, _| Err(MostroInternalErr(ServiceError::LnNodeError("lost".into()))),
+            )
+            .await;
+
+            assert!(failed.is_err());
+            let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, Status::Dispute.to_string());
+            // The solver comes first for the grace time, then the release.
+            let soon = crate::db::find_unmarked_release_claims(ctx.pool(), 600).await;
+            assert!(soon.unwrap().is_empty());
+            let left = is_left_to_the_scheduler(ctx.pool(), order.id).await;
+            assert_eq!(
+                left, released,
+                "an order nobody released stays with the solver"
+            );
+        }
+    }
+
+    /// Once the escrow is settled, the order must not be closed by such a release
+    /// while the ruling still has to be repeated.
+    #[tokio::test]
+    async fn a_release_handed_back_before_does_not_overtake_the_ruling() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        for step in [
+            "UPDATE orders SET release_claimed_at = 1, release_prior_status = 'dispute'",
+            "CREATE TRIGGER no_slash BEFORE UPDATE OF slashed_reason ON bonds \
+             BEGIN SELECT RAISE(ABORT, 'injected slash failure'); END",
+        ] {
+            sqlx::query(step).execute(ctx.pool()).await.unwrap();
+        }
+        let event = admin_event(admin.public_key());
+        let ruling = ruling(order.id, false, true);
+
+        let failed = admin_settle_action_with_settle(
+            &ctx,
+            ruling.clone(),
+            &event,
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await;
+        assert!(failed.is_err());
+        // However long the solver takes to repeat it.
+        assert!(!is_left_to_the_scheduler(ctx.pool(), order.id).await);
+        sqlx::query("DROP TRIGGER no_slash")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+
+        admin_settle_action_with_settle(&ctx, ruling, &event, &admin, &mut ln, async |_, _, _| {
+            Ok(())
+        })
+        .await
+        .expect("the ruling can be repeated");
+        let taker = Bond::by_id(ctx.pool(), taker.id).await.unwrap().unwrap();
+        assert!(taker.slashed_reason.is_some());
+    }
+
+    /// The order can leave the dispute while the settle runs, by an earlier release
+    /// that the scheduler takes forward, say. Then nothing of the ruling is written,
+    /// and the solver must hear that.
+    #[tokio::test]
+    async fn a_ruling_that_comes_too_late_is_not_reported_as_done() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let result = admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, false, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| {
+                sqlx::query("UPDATE orders SET status = 'settled-hold-invoice'")
+                    .execute(ctx.pool())
+                    .await
+                    .unwrap();
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "the solver must not be told it is done, got {result:?}"
+        );
+        let taker = Bond::by_id(ctx.pool(), taker.id).await.unwrap().unwrap();
+        assert_eq!(taker.state, BondState::Locked.to_string());
+        assert!(taker.slashed_reason.is_none());
+    }
+
+    /// Once the grace time is over, the scheduler may take an earlier release
+    /// forward. A settle that LND does not answer has given up by then, and the
+    /// solver can repeat the ruling.
+    #[tokio::test]
+    async fn a_settle_without_an_answer_ends_well_before_the_scheduler_takes_over() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, _, _) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        let grace = crate::scheduler::UNMARKED_CLAIM_GRACE_SECS.unsigned_abs();
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(grace / 2),
+            admin_settle_action_with_settle(
+                &ctx,
+                ruling(order.id, false, true),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| {
+                    // From here on only the timers move, and the clock jumps to the
+                    // next one. The database has its own, so not before.
+                    tokio::time::pause();
+                    std::future::pending().await
+                },
+            ),
+        )
+        .await;
+        tokio::time::resume();
+
+        let result = result.expect("the settle must not wait for ever");
+        assert!(
+            matches!(result, Err(MostroInternalErr(ServiceError::LnNodeError(_)))),
+            "got {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, Status::Dispute.to_string());
+    }
+
+    /// The same rule as in `admin_cancel`: a bond preimage that does not open,
+    /// or is missing, stops the ruling while the escrow is still held.
+    #[tokio::test]
+    async fn a_bond_that_does_not_open_stops_the_ruling_before_the_settle() {
+        let unusable = [Some("sealed1:by another key"), None];
+        // The bond of a range maker is settled later, but with the same preimage.
+        for (preimage, slash_maker) in unusable.into_iter().flat_map(|p| [(p, false), (p, true)]) {
+            let pool = setup_pool().await;
+            let ctx = build_ctx(pool.clone());
+            let mut ln = dead_lnd().await;
+            let admin = Keys::generate();
+            let seller = Keys::generate().public_key();
+            let buyer = Keys::generate().public_key();
+            let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+            assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+            sqlx::query("UPDATE bonds SET preimage = ? WHERE id = ?")
+                .bind(preimage)
+                .bind(if slash_maker { maker.id } else { taker.id })
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            let settled = std::cell::Cell::new(false);
+
+            let result = admin_settle_action_with_settle(
+                &ctx,
+                ruling(order.id, slash_maker, !slash_maker),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| {
+                    settled.set(true);
+                    Ok(())
+                },
+            )
+            .await;
+
+            assert!(
+                result.is_err(),
+                "slash the maker: {slash_maker}, preimage {preimage:?}"
+            );
+            assert!(
+                !settled.get(),
+                "the escrow must not move for this ruling, slash the maker: {slash_maker}, preimage {preimage:?}"
+            );
+        }
+    }
+
+    /// Closing the dispute waits for the relays, and a restart meanwhile would
+    /// lose a ruling that is not written yet. Here the close only works once
+    /// both slashes are.
+    #[tokio::test]
+    async fn the_ruling_is_recorded_before_the_dispute_is_closed() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let (order, maker, taker) = disputed_range_with_bonds(ctx.pool(), seller, buyer).await;
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+        sqlx::query(
+            "CREATE TRIGGER close_needs_the_ruling BEFORE UPDATE ON disputes \
+             WHEN (SELECT COUNT(*) FROM bonds WHERE slashed_reason IS NOT NULL) < 2 \
+             BEGIN SELECT RAISE(ABORT, 'the ruling is not recorded yet'); END",
+        )
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+        admin_settle_action_with_settle(
+            &ctx,
+            ruling(order.id, true, true),
+            &admin_event(admin.public_key()),
+            &admin,
+            &mut ln,
+            async |_, _, _| Ok(()),
+        )
+        .await
+        .unwrap();
+
+        let dispute = crate::db::find_dispute_by_order_id(ctx.pool(), order.id)
+            .await
+            .unwrap();
+        assert_eq!(dispute.status, DisputeStatus::Settled.to_string());
+        // LND is not reachable here: the retry job and the sweep do the rest.
+        let state = state_of(ctx.pool(), &taker).await;
+        assert_eq!(state, BondState::PendingSettle.to_string());
+        let maker = Bond::by_id(ctx.pool(), maker.id).await.unwrap().unwrap();
+        assert_eq!(maker.state, BondState::Locked.to_string());
+        assert_eq!(maker.slashed_share_sats, 400);
     }
 }
 

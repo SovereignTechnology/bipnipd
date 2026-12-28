@@ -74,8 +74,8 @@ whoever locked it and moves no funds out of the node.
 
 Inflows are recorded at `settle_hold_invoice` call sites — the escrow settle
 path (`src/util.rs`, `fn settle_seller_hold_invoice`) and the bond slash paths
-(`src/app/bond/slash.rs`, `fn slash_one` and
-`fn resolve_range_maker_bond_at_close`).
+(`src/app/bond/slash.rs`, `fn settle_recorded_slash`, `fn retry_pending_settle`
+and `fn resolve_range_maker_bond_at_close`).
 
 ### 3.1 Existing defenses, and where the breaker sits among them
 

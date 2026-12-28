@@ -1688,22 +1688,66 @@ pub async fn hand_back_release_claim(
     Ok(result.rows_affected() == 1)
 }
 
+/// A solver is about to settle the escrow of a disputed order. A release of it
+/// that was handed back ([`hand_back_release_claim`]) would be taken forward as
+/// soon as LND shows the escrow settled, and the order closed without the
+/// solver's ruling. So its claim starts again from now: the scheduler leaves it
+/// alone for the grace time, and the old release cannot use it any more
+/// ([`mark_release_settled`]). It is not removed, because the settle may land
+/// without this process hearing of it, and then this claim is what brings the
+/// buyer's payout. An order without a claim gets none. False when the order is
+/// no longer in dispute.
+pub async fn take_over_release_claim(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<bool, MostroError> {
+    let result = sqlx::query(
+        "UPDATE orders \
+         SET release_claimed_at = CASE WHEN release_claimed_at IS NOT NULL THEN ?1 END \
+         WHERE id = ?2 AND status = 'dispute'",
+    )
+    .bind(chrono::Utc::now().timestamp())
+    .bind(order_id)
+    .execute(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// The escrow is settled, but the solver's ruling could not be written and has to
+/// be sent again. Until then no release may close the order without it.
+pub async fn withdraw_release_claim(pool: &SqlitePool, order_id: Uuid) -> Result<(), MostroError> {
+    sqlx::query("UPDATE orders SET release_claimed_at = NULL WHERE id = ? AND status = 'dispute'")
+        .bind(order_id)
+        .execute(pool)
+        .await
+        .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
+    Ok(())
+}
+
 /// The release's own settle returned: write `hold_settled_at` and, if the
 /// scheduler handed the claim back while the settle was still running, take
 /// the order forward to `settled-hold-invoice` again. The escrow is settled
 /// either way, so the release the seller asked for goes on. Refuses (false)
 /// when the order has left the release path altogether (cancelled, completed),
-/// which needs an operator.
-pub async fn mark_release_settled(pool: &SqlitePool, order_id: Uuid) -> Result<bool, MostroError> {
+/// which needs an operator, and when its claim is newer than `claimed_until`:
+/// somebody else sees to the order now (a solver, [`take_over_release_claim`],
+/// or another release). A release passes the time of its own claim, the
+/// scheduler the start of its grace time.
+pub async fn mark_release_settled(
+    pool: &SqlitePool,
+    order_id: Uuid,
+    claimed_until: i64,
+) -> Result<bool, MostroError> {
     let result = sqlx::query(
         "UPDATE orders SET status = 'settled-hold-invoice', \
                 hold_settled_at = COALESCE(hold_settled_at, ?1) \
-         WHERE id = ?2 \
-           AND (status = 'settled-hold-invoice' \
-                OR (status IN ('fiat-sent', 'dispute') AND release_claimed_at IS NOT NULL))",
+         WHERE id = ?2 AND release_claimed_at <= ?3 \
+           AND status IN ('settled-hold-invoice', 'fiat-sent', 'dispute')",
     )
     .bind(chrono::Utc::now().timestamp())
     .bind(order_id)
+    .bind(claimed_until)
     .execute(pool)
     .await
     .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
@@ -5981,11 +6025,97 @@ mod tests {
 
         // The settle is found to have landed: the release goes forward and the
         // order leaves this view for the re-drive's.
-        assert!(super::mark_release_settled(&pool, handed).await.unwrap());
+        let now = chrono::Utc::now().timestamp();
+        assert!(super::mark_release_settled(&pool, handed, now - 600)
+            .await
+            .unwrap());
         let (status, marker) = status_and_marker(&pool, handed).await;
         assert_eq!(status, "settled-hold-invoice");
         assert!(marker.is_some());
         assert!(!found(pool.clone()).await.contains(&handed));
+    }
+
+    async fn claim_time(pool: &SqlitePool, id: uuid::Uuid) -> Option<i64> {
+        sqlx::query_scalar("SELECT release_claimed_at FROM orders WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// The orders of [`super::find_unmarked_release_claims`]; -1 looks past any grace time.
+    async fn unmarked(pool: &SqlitePool, older_than_secs: i64) -> Vec<uuid::Uuid> {
+        super::find_unmarked_release_claims(pool, older_than_secs)
+            .await
+            .unwrap()
+            .iter()
+            .map(|order| order.id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_claim_taken_over_by_a_solver_waits_for_the_solver_first() {
+        let pool = setup_orders_db().await.unwrap();
+        let disputed = uuid::Uuid::new_v4();
+        let releasing = uuid::Uuid::new_v4();
+        let unclaimed = uuid::Uuid::new_v4();
+        for id in [disputed, releasing] {
+            insert_unmarked_claim(&pool, id, Some(3600), Some("dispute")).await;
+        }
+        insert_settled_order(&pool, unclaimed, "dispute").await;
+        let grace = 600;
+        assert!(super::hand_back_release_claim(&pool, disputed, grace)
+            .await
+            .unwrap());
+        let of_the_release = claim_time(&pool, disputed).await.unwrap();
+
+        for (id, in_dispute) in [(disputed, true), (releasing, false), (unclaimed, true)] {
+            let taken = super::take_over_release_claim(&pool, id).await.unwrap();
+            assert_eq!(taken, in_dispute);
+        }
+        assert_eq!(claim_time(&pool, unclaimed).await, None, "nothing to keep");
+
+        // Neither the scheduler nor the old release acts on it now.
+        assert_eq!(unmarked(&pool, grace).await, vec![releasing]);
+        let old = super::mark_release_settled(&pool, disputed, of_the_release).await;
+        assert!(!old.unwrap());
+        assert_eq!(status_and_marker(&pool, disputed).await.0, "dispute");
+
+        // After the grace time the scheduler does, if LND shows the escrow settled.
+        assert!(unmarked(&pool, -1).await.contains(&disputed));
+        let now = chrono::Utc::now().timestamp();
+        assert!(super::mark_release_settled(&pool, disputed, now)
+            .await
+            .unwrap());
+        let (status, marker) = status_and_marker(&pool, disputed).await;
+        assert_eq!(status, "settled-hold-invoice");
+        assert!(marker.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_claim_is_not_taken_forward() {
+        let pool = setup_orders_db().await.unwrap();
+        let disputed = uuid::Uuid::new_v4();
+        let releasing = uuid::Uuid::new_v4();
+        for id in [disputed, releasing] {
+            insert_unmarked_claim(&pool, id, Some(3600), Some("dispute")).await;
+        }
+        assert!(super::hand_back_release_claim(&pool, disputed, 600)
+            .await
+            .unwrap());
+
+        for id in [disputed, releasing] {
+            super::withdraw_release_claim(&pool, id).await.unwrap();
+        }
+
+        // Only an order in dispute waits for a solver; the other release goes on.
+        assert_eq!(unmarked(&pool, -1).await, vec![releasing]);
+        let now = chrono::Utc::now().timestamp();
+        for (id, goes_on) in [(disputed, false), (releasing, true)] {
+            let marked = super::mark_release_settled(&pool, id, now).await.unwrap();
+            assert_eq!(marked, goes_on);
+        }
+        assert_eq!(status_and_marker(&pool, disputed).await.0, "dispute");
     }
 
     #[tokio::test]
@@ -6039,7 +6169,10 @@ mod tests {
         assert_eq!(status_and_marker(&pool, id).await.0, "fiat-sent");
 
         // The release's own settle returns now: the escrow is settled.
-        assert!(super::mark_release_settled(&pool, id).await.unwrap());
+        let claimed_at = claim_time(&pool, id).await.unwrap();
+        assert!(super::mark_release_settled(&pool, id, claimed_at)
+            .await
+            .unwrap());
         let (status, marker) = status_and_marker(&pool, id).await;
         assert_eq!(status, "settled-hold-invoice");
         assert!(marker.is_some());
@@ -6047,7 +6180,10 @@ mod tests {
         // An order that never had a release claim is not pulled forward.
         let unclaimed = uuid::Uuid::new_v4();
         insert_settled_order(&pool, unclaimed, "fiat-sent").await;
-        assert!(!super::mark_release_settled(&pool, unclaimed).await.unwrap());
+        let now = chrono::Utc::now().timestamp();
+        assert!(!super::mark_release_settled(&pool, unclaimed, now)
+            .await
+            .unwrap());
         // Nor is one that left the release path.
         let canceled = uuid::Uuid::new_v4();
         insert_unmarked_claim(&pool, canceled, Some(3600), Some("dispute")).await;
@@ -6056,7 +6192,9 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert!(!super::mark_release_settled(&pool, canceled).await.unwrap());
+        assert!(!super::mark_release_settled(&pool, canceled, now)
+            .await
+            .unwrap());
     }
 
     async fn insert_inflight_order(
