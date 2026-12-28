@@ -981,6 +981,8 @@ const BINDING_LOOK_EVERY_SECS: u64 = 600;
 const BINDING_FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// How many events a look asks a relay for at a time.
 const BINDING_PAGE: usize = 100;
+/// A relay may give fewer than it was asked for, but not that few while it holds more.
+const BINDING_PAGE_AT_LEAST: usize = 20;
 /// How long a whole look, with what follows from it, may hold up the scheduler.
 const BINDING_LOOK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -1065,12 +1067,14 @@ fn after_look<'a>(
     }
 }
 
-/// What the relays hold about `node` at `now`, whoever published it: every statement fully
-/// verified, one that does not check passed over. What is older than the newest may be missing.
-/// `None` when no relay answered.
+/// What the relays hold about `node` at `now`, whoever published it: every statement dated `since`
+/// or later, fully verified, and maybe older ones. One that does not check is passed over. Once a
+/// revocation of that time is found, the others may be missing: it decides alone ([`after_look`]).
+/// `None` when no relay could be read that far back.
 async fn binding_statements(
     client: &nostr_sdk::prelude::Client,
     node: &secp256k1::PublicKey,
+    since: u64,
     now: u64,
 ) -> Option<Vec<SignedStatement>> {
     use nostr_sdk::prelude::RelayCapabilities;
@@ -1082,7 +1086,7 @@ async fn binding_statements(
     // Each relay on its own: the client's own fetch does not say which of them answered.
     let reads = relays
         .into_values()
-        .map(|relay| async move { statements_on(&relay, node, now).await });
+        .map(|relay| async move { statements_on(&relay, node, since, now).await });
     let answers = futures::future::join_all(reads).await;
     let answers: Vec<_> = answers.into_iter().flatten().collect();
     (!answers.is_empty()).then(|| answers.concat())
@@ -1092,11 +1096,12 @@ async fn binding_statements(
 /// be read as far back as needed.
 ///
 /// Anyone can publish events that name the node, and a relay gives its newest ones first and only
-/// so many at a time. So this reads on until what is left is older than a statement that checks,
-/// or a revocation is found.
+/// so many at a time. So this reads on until what is left is older than `since`, also past newer
+/// bindings: a revocation may be behind them.
 async fn statements_on(
     relay: &nostr_sdk::prelude::Relay,
     node: &secp256k1::PublicKey,
+    since: u64,
     now: u64,
 ) -> Option<Vec<SignedStatement>> {
     use nostr_sdk::prelude::{Filter, Kind, Timestamp};
@@ -1113,7 +1118,7 @@ async fn statements_on(
             .limit(BINDING_PAGE);
         let left = BINDING_FETCH_TIMEOUT.saturating_sub(asked.elapsed());
         let events = relay.fetch_events(filter).timeout(left).await;
-        // A relay that stays silent or hangs up gives no events and no error either.
+        // A relay that stays silent or hangs up gives no error, only what had come until then.
         let answered = asked.elapsed() < BINDING_FETCH_TIMEOUT && relay.status().is_connected();
         let events = match events {
             Ok(events) if answered || !events.is_empty() => events,
@@ -1126,29 +1131,23 @@ async fn statements_on(
                 .filter_map(|event| SignedStatement::from_event(event).ok())
                 .filter(|signed| signed.statement.node_pubkey == *node),
         );
-        let short = events.len() < BINDING_PAGE;
+        let revoked = held.iter().any(|signed| {
+            signed.statement.action == BindingAction::Revoke && signed.statement.created_at >= since
+        });
         let dates = events.iter().map(|event| event.created_at.as_secs());
         let oldest = dates.min().unwrap_or(until);
-        // Nothing left to read outranks one of these: it is older, or as old as a revocation,
-        // which wins its second. So a flood in that second cannot hide the revocation.
-        if held.iter().any(|signed| {
-            short
-                || signed.statement.created_at > oldest
-                || signed.statement.action == BindingAction::Revoke
-        }) {
+        let all = answered && (events.len() < BINDING_PAGE_AT_LEAST || oldest < since);
+        if revoked || all {
             return Some(held);
         }
-        if oldest >= until {
-            if short {
-                return Some(held);
-            }
-            // This one second holds more than a page shows.
+        // The relay broke off, or this one second holds more than a page shows.
+        if !answered || oldest >= until {
             break;
         }
         until = oldest;
     }
     tracing::warn!(
-        "liquidity bonds: {} holds more about this instance's node than can be read",
+        "liquidity bonds: what {} holds about this instance's node could not be read to the end",
         relay.url()
     );
     None
@@ -1202,7 +1201,7 @@ async fn look_after_binding(
     };
     let ours = SignedStatement::from_event(event)
         .map_err(|_| broken("the instance's node binding does not verify"))?;
-    let held = binding_statements(client, &ours.statement.node_pubkey, now).await;
+    let held = binding_statements(client, &ours.statement.node_pubkey, own.since, now).await;
     match after_look(held.as_deref(), &ours, own.since, now) {
         AfterLook::Leave => {}
         AfterLook::SendAgain => {
@@ -2525,7 +2524,7 @@ mod tests {
     /// What the relays of `client` hold of the node's word, oldest first.
     async fn said(client: &Client, node: &MockNode) -> Vec<Statement> {
         let node = secp256k1::PublicKey::from_str(&node.pubkey()).unwrap();
-        let held = binding_statements(client, &node, now()).await;
+        let held = binding_statements(client, &node, 0, now()).await;
         let held = held.expect("the relay answers").into_iter();
         let mut said: Vec<_> = held.map(|signed| signed.statement).collect();
         said.sort_by_key(|says| says.created_at);
@@ -2848,7 +2847,7 @@ mod tests {
             bound.publish_noise(700).await;
         }
         let node = secp256k1::PublicKey::from_str(&bound.node.pubkey()).unwrap();
-        let held = binding_statements(&bound.client, &node, now()).await;
+        let held = binding_statements(&bound.client, &node, bound.start, now()).await;
         assert_eq!(held, None);
         let sent = bound.own.event.clone();
         bound
@@ -2881,6 +2880,55 @@ mod tests {
         bound.step(600).await.unwrap();
         assert!(bound.own.revoked);
         assert_eq!(bound.own.event, sent);
+    }
+
+    #[tokio::test]
+    async fn a_revocation_behind_a_newer_binding_and_a_flood_is_found() {
+        let mut bound = Bound::new().await;
+        let (other, stranger) = (Keys::generate(), Keys::generate());
+        let ours = bound.keys.clone();
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 60)
+            .await;
+        for after in 100..350 {
+            bound.publish_noise(after).await;
+        }
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 550)
+            .await;
+        let sent = bound.own.event.clone();
+        bound.step(600).await.unwrap();
+        assert!(bound.own.revoked);
+        assert_eq!(bound.own.event, sent);
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_gives_less_than_asked_is_not_taken_as_read_to_the_end() {
+        let mut bound = Bound::unpublished().await;
+        bound.relay = LocalRelay::builder().max_filter_limit(50).build();
+        bound.relay.run().await.unwrap();
+        bound.client = client_of(&[bound.relay.url().await]).await;
+        bound.step(0).await.unwrap();
+        let (other, stranger) = (Keys::generate(), Keys::generate());
+        let ours = bound.keys.clone();
+
+        // It holds a revocation, behind more events of one second than it gives at a time.
+        bound
+            .publish(BindingAction::Revoke, (&ours, &stranger), 60)
+            .await;
+        for _ in 0..60 {
+            bound.publish_noise(100).await;
+        }
+        bound
+            .publish(BindingAction::Bind, (&other, &other), 550)
+            .await;
+        let sent = bound.own.event.clone();
+        bound.step(600).await.unwrap();
+        assert!(!bound.own.revoked);
+        assert_eq!(bound.own.event, sent, "nothing is signed");
+        let node = secp256k1::PublicKey::from_str(&bound.node.pubkey()).unwrap();
+        let held = binding_statements(&bound.client, &node, bound.start, now()).await;
+        assert_eq!(held, None);
     }
 
     #[tokio::test]
@@ -2956,7 +3004,7 @@ mod tests {
         let nobody = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
         let client = client_of(&[silent.url().await, nobody]).await;
         let asked = std::time::Instant::now();
-        assert_eq!(binding_statements(&client, &node, now()).await, None);
+        assert_eq!(binding_statements(&client, &node, 0, now()).await, None);
         assert!(
             asked.elapsed() < BINDING_LOOK_TIMEOUT,
             "it does not wait on"
@@ -2967,7 +3015,7 @@ mod tests {
         client.add_relay(empty.url().await).await.unwrap();
         client.connect().and_wait(Duration::from_secs(5)).await;
         assert_eq!(
-            binding_statements(&client, &node, now()).await,
+            binding_statements(&client, &node, 0, now()).await,
             Some(vec![])
         );
     }
