@@ -893,7 +893,7 @@ async fn bonding_step(
         .map(|bond| u64::try_from(bond.created_at).unwrap_or(0))
         .min()
         .unwrap_or(now);
-    let halfway = window_end.saturating_sub(ring.terms.open_window_secs / 2);
+    let halfway = window_end.saturating_sub(ring.terms.open_window_secs.div_ceil(2));
     let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(halfway);
     if now < pay_by {
         let description = format!("bipnip ring bond {}", &ring_id[..16]);
@@ -2826,7 +2826,12 @@ mod tests {
     async fn a_bond_can_be_paid_for_an_hour_and_never_past_half_of_the_window() {
         let ctx = ctx().await;
         let node = testing::shared();
-        for (window, payable) in [(3_600, 1_800), (7_200, 3_600), (48 * 3_600, 3_600)] {
+        for (window, payable) in [
+            (3_600, 1_800),
+            (3_601, 1_800),
+            (7_200, 3_600),
+            (48 * 3_600, 3_600),
+        ] {
             let parties = [hurried(window), Party::new()];
             let (id, ring, hashes) = bonding(&ctx, &parties).await;
             // The invoices run out with the time to pay. The ring was filled a moment before

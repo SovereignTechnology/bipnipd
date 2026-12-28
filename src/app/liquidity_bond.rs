@@ -1202,6 +1202,9 @@ async fn look_after_binding(
     match after_look(held.as_deref(), &ours, own.since, now) {
         AfterLook::Leave => {}
         AfterLook::SendAgain => {
+            // No relay holds it: until one takes it back, the next passes send it. A revocation
+            // made since then outranks it, by its first date.
+            own.sent = false;
             crate::publish::send_event_first_ack(client, event, |_| {}).await?;
             own.sent = true;
             tracing::info!("liquidity bonds: the relays did not hold the node binding; sent again");
@@ -1622,8 +1625,12 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{invoice, pool, MockNode};
     use super::*;
-    use nostr_sdk::local_relay::LocalRelay;
-    use nostr_sdk::prelude::Client;
+    use nostr_sdk::local_relay::{LocalRelay, WritePolicy, WritePolicyResult};
+    use nostr_sdk::prelude::{Client, MachineReadablePrefix};
+    use std::future::Future;
+    use std::net::SocketAddr;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// One fixed "now" for the whole run: the real time, because claim invoices are real ones.
     static START: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
@@ -2477,6 +2484,40 @@ mod tests {
         relay
     }
 
+    /// What a relay answers while it is told to take nothing.
+    #[derive(Debug, Clone, Default)]
+    struct Refuses(Arc<AtomicBool>);
+
+    impl WritePolicy for Refuses {
+        fn admit_event<'a>(
+            &'a self,
+            _event: &'a Event,
+            _addr: &'a SocketAddr,
+        ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            let refuses = self.0.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if refuses {
+                    WritePolicyResult::reject(MachineReadablePrefix::Error, "not now")
+                } else {
+                    WritePolicyResult::Accept
+                }
+            })
+        }
+    }
+
+    impl Refuses {
+        fn set(&self, refuses: bool) {
+            self.0.store(refuses, Ordering::SeqCst);
+        }
+
+        /// An empty relay that asks this before it takes an event.
+        async fn relay(&self) -> LocalRelay {
+            let relay = LocalRelay::builder().write_policy(self.clone()).build();
+            relay.run().await.unwrap();
+            relay
+        }
+    }
+
     /// What the relays of `client` hold of the node's word, oldest first.
     async fn said(client: &Client, node: &MockNode) -> Vec<Statement> {
         let node = secp256k1::PublicKey::from_str(&node.pubkey()).unwrap();
@@ -2606,36 +2647,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_new_binding_no_relay_took_yet_is_sent_again_with_its_date() {
-        use nostr_sdk::local_relay::{WritePolicy, WritePolicyResult};
-        use nostr_sdk::prelude::MachineReadablePrefix;
-        use std::future::Future;
-        use std::net::SocketAddr;
-        use std::pin::Pin;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        #[derive(Debug, Clone, Default)]
-        struct Refuses(Arc<AtomicBool>);
-        impl WritePolicy for Refuses {
-            fn admit_event<'a>(
-                &'a self,
-                _event: &'a Event,
-                _addr: &'a SocketAddr,
-            ) -> Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
-                let refuses = self.0.load(Ordering::SeqCst);
-                Box::pin(async move {
-                    if refuses {
-                        WritePolicyResult::reject(MachineReadablePrefix::Error, "not now")
-                    } else {
-                        WritePolicyResult::Accept
-                    }
-                })
-            }
-        }
-
         let refuses = Refuses::default();
         let mut bound = Bound::unpublished().await;
-        bound.relay = LocalRelay::builder().write_policy(refuses.clone()).build();
-        bound.relay.run().await.unwrap();
+        bound.relay = refuses.relay().await;
         bound.client = client_of(&[bound.relay.url().await]).await;
         bound.step(0).await.unwrap();
         let (other, stranger) = (Keys::generate(), Keys::generate());
@@ -2645,13 +2659,13 @@ mod tests {
             .await;
         let theirs = (BindingAction::Bind, other.public_key().to_hex(), 60);
 
-        refuses.0.store(true, Ordering::SeqCst);
+        refuses.set(true);
         assert!(bound.step(600).await.is_err());
         let signed = bound.own.event.clone();
         assert!(bound.step(610).await.is_err());
         let before = vec![bound.own_word(0), theirs.clone()];
         assert_eq!(bound.held().await, before);
-        refuses.0.store(false, Ordering::SeqCst);
+        refuses.set(false);
         bound.step(620).await.unwrap();
         assert_eq!(bound.own.event, signed);
         assert_eq!(
@@ -2761,6 +2775,24 @@ mod tests {
         let theirs = (BindingAction::Bind, other.public_key().to_hex(), -60);
         assert_eq!(bound.held().await, vec![theirs, bound.own_word(0)]);
         assert_eq!(bound.own.event, Some(sent));
+    }
+
+    #[tokio::test]
+    async fn a_lost_binding_that_no_relay_takes_back_yet_is_sent_at_the_next_pass() {
+        let mut bound = Bound::new().await;
+        let sent = bound.own.event.clone();
+        // The relay comes back without what it held, and takes nothing at first.
+        let refuses = Refuses::default();
+        bound.relay = refuses.relay().await;
+        bound.client = client_of(&[bound.relay.url().await]).await;
+        refuses.set(true);
+        assert!(bound.step(600).await.is_err());
+        assert!(bound.step(610).await.is_err());
+        assert_eq!(bound.held().await, vec![]);
+        refuses.set(false);
+        bound.step(620).await.unwrap();
+        assert_eq!(bound.held().await, vec![bound.own_word(0)]);
+        assert_eq!(bound.own.event, sent);
     }
 
     #[tokio::test]
