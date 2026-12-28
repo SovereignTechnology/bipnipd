@@ -41,7 +41,7 @@ pre-release-hook = [
 
 
 [dependencies]
-mutants = "0.0.3" # For #[mutants::skip] annotations
+mutants = "0.0.4" # For #[mutants::skip] annotations
 chrono = "0.4.35"
 easy-hasher = "2.2.1"
 lightning-invoice = { version = "0.33.1", features = ["std"] }
@@ -83,11 +83,11 @@ tracing-subscriber = { version = "0.3.18", features = ["env-filter"] }
 async-trait = "0.1.83"
 futures = "0.3.31"
 clap = { version = "4.5.45", features = ["derive"] }
-lnurl-rs = { version = "0.9.0", default-features = false, features = ["ureq"] }
+lnurl-rs = { version = "0.11.0", default-features = false, features = ["ureq"] }
 once_cell = "1.20.2"
 bitcoin = "0.32.5"
-dialoguer = "0.11"
-dirs = "6.0.0"
+dialoguer = "0.12"
+dirs = "7.0.0"
 dotenvy = "0.15.7"
 clearscreen = "4.0.1"
 tonic = "0.14.2"
@@ -102,7 +102,7 @@ zeroize = "1.8"
 [dev-dependencies]
 tokio = { version = "1.47.1", features = ["full", "test-util", "macros"] }
 axum = "0.8.4"
-tower-http = { version = "0.6.6", features = ["cors"] }
+tower-http = { version = "0.7.1", features = ["cors"] }
 bech32 = "0.11.0"
 nostr-sdk = { version = "0.45.1", features = ["local-relay"] }
 

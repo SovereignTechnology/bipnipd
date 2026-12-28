@@ -58,7 +58,7 @@ jobs:
       ortsom_ref: ${{ steps.resolve.outputs.ortsom_ref }}
       ortsom_ref_overridden: ${{ steps.resolve.outputs.ortsom_ref_overridden }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # An irrelevant label event uploads nothing; resolve then rejects.
@@ -152,7 +152,7 @@ jobs:
       # them anonymous.
       DOCKERHUB_PULL: ${{ secrets.DOCKERHUB_PULL_TOKEN != '' }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: mostro
           persist-credentials: false
@@ -192,7 +192,7 @@ jobs:
           echo "state=$state" >> "$GITHUB_OUTPUT"
 
       # The only step that sees the deploy key (§ 5, § 9.3).
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.select.outputs.state == 'go'
         with:
           repository: MostroP2P/ortsom
@@ -440,7 +440,7 @@ jobs:
       group: ortsom-verdict-${{ needs.resolve.outputs.pr }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
