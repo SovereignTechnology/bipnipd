@@ -46,7 +46,7 @@ use mostro_core::node_binding::{
 };
 use mostro_core::prelude::*;
 use nostr_sdk::prelude::{Event, FinalizeEvent, Keys};
-use sqlx::{Row, SqliteConnection, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqliteExecutor, SqlitePool};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -379,7 +379,7 @@ fn read(row: &sqlx::sqlite::SqliteRow) -> Result<Bond, MostroError> {
 
 /// The bonds of one order, oldest first.
 pub async fn of_order(
-    pool: &SqlitePool,
+    db: impl SqliteExecutor<'_>,
     kind: &str,
     order_id: Uuid,
 ) -> Result<Vec<Bond>, MostroError> {
@@ -388,7 +388,7 @@ pub async fn of_order(
     ))
     .bind(kind)
     .bind(order_id.to_string())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
     .map_err(db_err)?;
     rows.iter().map(read).collect()

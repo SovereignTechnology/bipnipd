@@ -3374,7 +3374,6 @@ mod tests {
     async fn a_lease_that_cannot_be_judged_does_not_hold_up_another() {
         let ctx = ctx().await;
         let node = testing::shared();
-        let after = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
         // Two leases whose bonds are due. The pass comes to the first one first, whether it goes
         // by age or by order id.
         let (stuck, due) = loop {
@@ -3390,6 +3389,7 @@ mod tests {
         };
         // The node cannot say which channels the first seller has.
         node.set_graph_fails_for(&node_of(&stuck.1));
+        let after = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
         assert!(bond_pass(ctx.pool(), &*node, after).await.is_err());
         assert_eq!(bond_state(&ctx, stuck.0).await, liquidity_bond::LOCKED);
         assert_eq!(bond_state(&ctx, due).await, liquidity_bond::RELEASED);
@@ -3399,7 +3399,6 @@ mod tests {
     async fn a_lease_that_cannot_be_brought_to_its_seller_does_not_hold_up_the_bonds_due() {
         let ctx = ctx().await;
         let node = testing::shared();
-        let after = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
         let (seller, buyer) = (Party::new(), Party::new());
         let (due, _, _) = bonded_opened(&ctx, &seller, &buyer).await;
         // Paid, but the node cannot say which channels were there before.
@@ -3407,6 +3406,7 @@ mod tests {
         let (waiting, _, hash) = bonded_take(&ctx, &seller, &buyer).await;
         node.pay(&hash);
         node.set_graph_fails_for(&node_of(&seller));
+        let after = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
         assert!(bond_pass(ctx.pool(), &*node, after).await.is_err());
         assert_eq!(status(&ctx, waiting).await, BONDING);
         assert_eq!(bond_state(&ctx, waiting).await, liquidity_bond::LOCKED);

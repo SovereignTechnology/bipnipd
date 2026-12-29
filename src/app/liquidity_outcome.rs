@@ -14,7 +14,7 @@ use mostro_core::node_binding::Network;
 use mostro_core::outcome::{Deal, Outcome, OutcomeResult};
 use nostr_sdk::prelude::{FinalizeEvent, Timestamp};
 use secp256k1::PublicKey;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteExecutor, SqlitePool};
 
 use crate::app::context::AppContext;
 use mostro_core::prelude::*;
@@ -60,7 +60,11 @@ fn result_of(name: &str) -> Option<OutcomeResult> {
 }
 
 /// Keeps `decided` in the outbox, at `now`. The same subject and nodes are kept once.
-pub async fn queue(pool: &SqlitePool, decided: &Decided, now: u64) -> Result<(), MostroError> {
+pub async fn queue(
+    db: impl SqliteExecutor<'_>,
+    decided: &Decided,
+    now: u64,
+) -> Result<(), MostroError> {
     sqlx::query(
         "INSERT OR IGNORE INTO liquidity_outcomes \
          (deal, subject, network, node_a, node_b, result, outpoint, created_at) \
@@ -74,7 +78,7 @@ pub async fn queue(pool: &SqlitePool, decided: &Decided, now: u64) -> Result<(),
     .bind(decided.result.as_str())
     .bind(&decided.outpoint)
     .bind(i64::try_from(now).unwrap_or(i64::MAX))
-    .execute(pool)
+    .execute(db)
     .await
     .map_err(db_err)?;
     Ok(())
