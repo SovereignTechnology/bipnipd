@@ -870,7 +870,8 @@ async fn decide_bond(
 }
 
 /// The part of the bond pass that is about leases, at `now`: leases waiting for a bond are
-/// brought forward, and every lease bond still held is decided if it can be.
+/// brought forward, and every lease bond still held is decided if it can be. A lease that cannot
+/// be brought forward does not hold up the others; the error is returned at the end.
 pub(crate) async fn bond_pass(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -881,10 +882,17 @@ pub(crate) async fn bond_pass(
         .fetch_all(pool)
         .await
         .map_err(db_err)?;
+    let mut outcome = Ok(());
+    let mut go_on = |id: Uuid, step: Result<(), MostroError>| {
+        if let Err(e) = step {
+            tracing::warn!("lease {id}: bond not brought forward ({e}); the next pass retries");
+            outcome = Err(e);
+        }
+    };
     for row in rows {
         let id: String = row.try_get("id").map_err(db_err)?;
         if let Ok(id) = Uuid::parse_str(&id) {
-            bond_step(pool, node, id, now).await?;
+            go_on(id, bond_step(pool, node, id, now).await);
         }
     }
 
@@ -902,11 +910,11 @@ pub(crate) async fn bond_pass(
         };
         for bond in liquidity_bond::of_order(pool, LEASE, id).await? {
             if bond.state == liquidity_bond::REQUESTED || bond.state == liquidity_bond::LOCKED {
-                decide_bond(pool, node, id, &bond, now).await?;
+                go_on(id, decide_bond(pool, node, id, &bond, now).await);
             }
         }
     }
-    Ok(())
+    outcome
 }
 
 /// How many leases wait for a bond: the bond pass has work to do even before a bond exists.
@@ -3360,6 +3368,49 @@ mod tests {
             .await
             .is_err());
         assert_eq!(bond_state(&ctx, id).await, liquidity_bond::LOCKED);
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_judged_does_not_hold_up_another() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        let after = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
+        // Two leases whose bonds are due. The pass comes to the first one first, whether it goes
+        // by age or by order id.
+        let (stuck, due) = loop {
+            let mut made = Vec::new();
+            for _ in 0..2 {
+                let (seller, buyer) = (Party::new(), Party::new());
+                let (id, _, _) = bonded_opened(&ctx, &seller, &buyer).await;
+                made.push((id, seller));
+            }
+            if made[0].0 < made[1].0 {
+                break (made.remove(0), made.remove(0).0);
+            }
+        };
+        // The node cannot say which channels the first seller has.
+        node.set_graph_fails_for(&node_of(&stuck.1));
+        assert!(bond_pass(ctx.pool(), &*node, after).await.is_err());
+        assert_eq!(bond_state(&ctx, stuck.0).await, liquidity_bond::LOCKED);
+        assert_eq!(bond_state(&ctx, due).await, liquidity_bond::RELEASED);
+    }
+
+    #[tokio::test]
+    async fn a_lease_that_cannot_be_brought_to_its_seller_does_not_hold_up_the_bonds_due() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        let after = now() + liquidity_bond::settings().lease_bond_window_secs + 1;
+        let (seller, buyer) = (Party::new(), Party::new());
+        let (due, _, _) = bonded_opened(&ctx, &seller, &buyer).await;
+        // Paid, but the node cannot say which channels were there before.
+        let (seller, buyer) = (Party::new(), Party::new());
+        let (waiting, _, hash) = bonded_take(&ctx, &seller, &buyer).await;
+        node.pay(&hash);
+        node.set_graph_fails_for(&node_of(&seller));
+        assert!(bond_pass(ctx.pool(), &*node, after).await.is_err());
+        assert_eq!(status(&ctx, waiting).await, BONDING);
+        assert_eq!(bond_state(&ctx, waiting).await, liquidity_bond::LOCKED);
+        assert_eq!(bond_state(&ctx, due).await, liquidity_bond::RELEASED);
     }
 
     #[tokio::test]

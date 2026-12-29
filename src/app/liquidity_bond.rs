@@ -424,6 +424,23 @@ async fn invoice_of(
         .transpose()
 }
 
+/// The invoice of `payer`'s bond on an order, unless that bond was seen paid or is over.
+pub async fn unpaid_invoice(
+    pool: &SqlitePool,
+    kind: &str,
+    order_id: Uuid,
+    payer: &str,
+) -> Result<Option<String>, MostroError> {
+    let bonds = of_order(pool, kind, order_id).await?;
+    if !bonds
+        .iter()
+        .any(|bond| bond.payer_identity == payer && bond.state == REQUESTED)
+    {
+        return Ok(None);
+    }
+    invoice_of(pool, kind, order_id, payer).await
+}
+
 /// A fresh preimage and its payment hash, both in hex. The generator does not outlive the call.
 fn new_secret() -> (String, String) {
     use bitcoin::hex::DisplayHex;
@@ -1348,7 +1365,7 @@ pub(crate) mod testing {
     use bipnip_ln::{ChannelView, GraphChannel, NodeInfo, OpenRequest};
     use mostro_core::node_binding::sign_ln_message;
     use secp256k1::{Secp256k1, SecretKey};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{LazyLock, Mutex};
 
     #[derive(Default)]
@@ -1373,8 +1390,8 @@ pub(crate) mod testing {
         unsynced: bool,
         /// True when settles are not answered, while everything else is.
         settle_unanswered: bool,
-        /// A node whose channels cannot be asked for, while those of every other can.
-        graph_fails_for: Option<String>,
+        /// Nodes whose channels cannot be asked for, while those of every other can.
+        graph_fails_for: HashSet<String>,
         pay_outcome: Option<PaymentState>,
     }
 
@@ -1470,7 +1487,8 @@ pub(crate) mod testing {
 
         /// The node cannot say which channels `node` has.
         pub(crate) fn set_graph_fails_for(&self, node: &str) {
-            self.inner.lock().expect("node").graph_fails_for = Some(node.to_string());
+            let mut inner = self.inner.lock().expect("node");
+            inner.graph_fails_for.insert(node.to_string());
         }
 
         /// What the next payments end as; `None` means they succeed.
@@ -1675,7 +1693,7 @@ pub(crate) mod testing {
         async fn graph_channels(&self, node: &str) -> Result<Vec<GraphChannel>, BackendError> {
             let mut inner = self.inner.lock().expect("node");
             inner.spent += inner.slow;
-            if inner.down || inner.graph_fails_for.as_deref() == Some(node) {
+            if inner.down || inner.graph_fails_for.contains(node) {
                 return Err(down());
             }
             Ok(inner.graph.get(node).cloned().unwrap_or_default())
