@@ -21,7 +21,8 @@
 //!   roster sent to all of them. Each must sign the ring id.
 //! - `open`: every member has committed; all commits were sent to all members. Members open
 //!   their channel and report it; the member opened to confirms.
-//! - `success`: every channel was confirmed. `partial`: the window ended first.
+//! - `success`: every channel was confirmed. `partial`: the window ended first, or the last commit
+//!   came too late.
 //! - `bonding` (rings with a bond only): every member has committed and was sent a hold invoice
 //!   on this instance's node for the bond. Nobody is told to open until every bond is locked. A
 //!   bond not paid in time cancels the ring, and the bonds already locked go back. The time is
@@ -36,6 +37,18 @@
 //! never takes another member's bond, and a member that opened is safe from a neighbour that
 //! denies it. While the node cannot be asked, nothing is decided, and the ring closes only once
 //! the node has settled every bond that is taken.
+//!
+//! **When a ring opens.** In the first half of its window or not at all, with a bond or without:
+//! the other half is for opening the channels. Otherwise the member that commits last could open
+//! the ring a moment before its window ends, and all the others would have failed to open a
+//! channel. A ring that never opened owes nobody a channel, so when it ends this instance states
+//! nothing about its members.
+//!
+//! **Lost messages.** The instance sends each message once, from memory: a restart, or relays that
+//! are away, lose it. A member that hears nothing sends its commit or its channel report again,
+//! and is answered with what it missed ([`tell_again`], [`report_again`]), made from the stored
+//! rows. A repeat changes none of them. It only finishes a step this instance stopped in: the
+//! last commit opens the ring, and the last confirmation closes it, also when sent again.
 //!
 //! What the instance vouches for is small on purpose. Members check the roster, every binding in
 //! it and every commit themselves, and a channel counts only when the member it was opened to
@@ -62,17 +75,24 @@ use mostro_core::ring_message::{
 use mostro_core::ring_order::{RingOrder, RingOrderStatus};
 use nostr_sdk::prelude::{Event, FinalizeEvent, Keys, PublicKey, Timestamp};
 use rand::seq::SliceRandom;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteExecutor, SqlitePool};
+use std::collections::hash_map::{Entry, HashMap};
 use std::future::Future;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use uuid::Uuid;
 
 /// Most rings one identity may have open for slots at a time.
 const MAX_OPEN_RINGS_PER_CREATOR: i64 = 5;
 /// Longest a ring may wait for its slots to fill: 30 days.
 const MAX_OFFER_LIFETIME_SECS: u64 = 30 * 24 * 3600;
-/// How long after the time to pay a ring still opens when its bonds are all seen locked. They
-/// are asked for every ten seconds, so a minute covers a few passes that failed.
+/// How long after the time to pay a ring still opens when its bonds are all seen locked, if half
+/// of its window is not over by then. They are asked for every ten seconds, so a minute covers a
+/// few passes that failed.
 const BONDS_SEEN_LATE_SECS: u64 = 60;
+/// Shortest time between two repeats of one channel report that go on to the next member. An agent
+/// that hears nothing repeats it after five minutes; one that repeats it all the time would
+/// otherwise make this instance flood the other member.
+const REPORT_AGAIN_SECS: u64 = 60;
 /// Most order events one housekeeping pass brings up to date.
 const MAX_ORDER_EVENTS_PER_PASS: i64 = 100;
 
@@ -147,13 +167,13 @@ impl Member {
     }
 }
 
-async fn offer_by_id(pool: &SqlitePool, id: Uuid) -> Result<Option<Offer>, MostroError> {
+async fn offer_by_id(db: impl SqliteExecutor<'_>, id: Uuid) -> Result<Option<Offer>, MostroError> {
     let row = sqlx::query(
         "SELECT creator_identity, offer, status, ring, window_ends_at \
          FROM ring_offers WHERE id = ?",
     )
     .bind(id.to_string())
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await
     .map_err(db_err)?;
     let Some(row) = row else {
@@ -172,13 +192,13 @@ async fn offer_by_id(pool: &SqlitePool, id: Uuid) -> Result<Option<Offer>, Mostr
 }
 
 /// A ring's members: in opening order once the roster is fixed, in joining order before.
-async fn members_of(pool: &SqlitePool, id: Uuid) -> Result<Vec<Member>, MostroError> {
+async fn members_of(db: impl SqliteExecutor<'_>, id: Uuid) -> Result<Vec<Member>, MostroError> {
     let rows = sqlx::query(
         "SELECT identity, trade_pubkey, node, commit_sig, edge_txid, edge_index, edge_verified \
          FROM ring_members WHERE ring_offer_id = ? ORDER BY position, joined_at, identity",
     )
     .bind(id.to_string())
-    .fetch_all(pool)
+    .fetch_all(db)
     .await
     .map_err(db_err)?;
     let mut members = Vec::with_capacity(rows.len());
@@ -217,6 +237,96 @@ async fn advance(
         }
     }
     Ok(false)
+}
+
+/// Opens a ring that is in `from`, unless half of its window is over; false when it did not open.
+/// The clock is read with the write lock held: waiting for that can take seconds, and the other
+/// half of the window is the members' time to open their channels.
+async fn open_in_time(
+    pool: &SqlitePool,
+    id: Uuid,
+    from: &str,
+    half: u64,
+    clock: Clock<'_>,
+) -> Result<bool, MostroError> {
+    let mut tx = crate::db::begin_write(pool).await.map_err(db_err)?;
+    if clock() >= half {
+        return Ok(false);
+    }
+    let done = sqlx::query("UPDATE ring_offers SET status = ? WHERE id = ? AND status = ?")
+        .bind(OPEN)
+        .bind(id.to_string())
+        .bind(from)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// A ring with a roster, as one of its members finds it.
+struct Seated {
+    ring: Ring,
+    status: String,
+    members: Vec<Member>,
+    /// The member's place in `members`.
+    place: usize,
+}
+
+impl Seated {
+    fn member(&self) -> &Member {
+        &self.members[self.place]
+    }
+
+    /// The member this one opens its channel to.
+    fn next(&self) -> &Member {
+        &self.members[(self.place + 1) % self.members.len()]
+    }
+
+    /// The member that opens its channel to this one.
+    fn previous(&self) -> &Member {
+        let n = self.members.len();
+        &self.members[(self.place + n - 1) % n]
+    }
+
+    /// True while channels are opened and reported: the ring is open and its window goes on.
+    fn is_open(&self, now: u64) -> bool {
+        self.status == OPEN && now < self.ring.window_ends_at()
+    }
+}
+
+/// Ring `id` for the sender of `event`, which must be one of its members. Refused with
+/// `NotAllowedByStatus` while the ring has no roster, or if it ended before it had one.
+async fn seated(
+    pool: &SqlitePool,
+    id: Uuid,
+    event: &UnwrappedMessage,
+) -> Result<Seated, MostroError> {
+    let row = offer_by_id(pool, id)
+        .await?
+        .ok_or(refuse(CantDoReason::NotFound))?;
+    if row.ring.is_none() {
+        return Err(refuse(CantDoReason::NotAllowedByStatus));
+    }
+    let ring = row.ring()?;
+    let members = members_of(pool, id).await?;
+    let sender = event.identity.to_hex();
+    let place = members
+        .iter()
+        .position(|m| m.identity == sender)
+        .ok_or(refuse(CantDoReason::IsNotYourOrder))?;
+    Ok(Seated {
+        ring,
+        status: row.status,
+        members,
+        place,
+    })
+}
+
+/// When half of a window that ends at `window_end` is over. A ring opens before that or not at
+/// all: its members have the other half to open their channels in.
+fn half_over(ring: &Ring, window_end: u64) -> u64 {
+    window_end.saturating_sub(ring.terms.open_window_secs.div_ceil(2))
 }
 
 fn ring_payload(msg: &Message) -> Result<&RingPayload, MostroError> {
@@ -756,13 +866,27 @@ async fn take_ring_slot_action(
     Ok(())
 }
 
-/// A member signs the ring id. Checked: the ring is collecting commits, the sender is a member,
-/// and the signature is that member's over this ring's id. With the last commit all of them go
+/// A member signs the ring id. Checked: the sender is a member, the signature is that member's
+/// over this ring's id, and the ring is collecting commits. With the last commit all of them go
 /// to every member, and the ring is open.
+///
+/// Past that, a valid commit changes nothing and is answered with what the member missed
+/// ([`tell_again`]). While other members still have to sign there is nothing to tell, and a
+/// commit sent again is refused with `NotAllowedByStatus`.
 async fn ring_commit_action(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
+) -> Result<(), MostroError> {
+    ring_commit_at(ctx, msg, event, &now).await
+}
+
+/// [`ring_commit_action`] by `clock`.
+async fn ring_commit_at(
+    ctx: &AppContext,
+    msg: Message,
+    event: &UnwrappedMessage,
+    clock: Clock<'_>,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let id = order_id(&msg)?;
@@ -772,22 +896,16 @@ async fn ring_commit_action(
     commit
         .validate()
         .map_err(|_| refuse(CantDoReason::InvalidParameters))?;
-    let row = offer_by_id(pool, id)
-        .await?
-        .ok_or(refuse(CantDoReason::NotFound))?;
-    if row.status != COMMITTING {
-        return Err(refuse(CantDoReason::NotAllowedByStatus));
+    let seated = seated(pool, id, event).await?;
+    commit
+        .verify(&seated.ring, &event.identity)
+        .map_err(|e| match e {
+            RingMessageError::Commit(_) => refuse(CantDoReason::InvalidSignature),
+            _ => refuse(CantDoReason::InvalidParameters),
+        })?;
+    if seated.status != COMMITTING {
+        return tell_again(pool, id, &seated, clock()).await;
     }
-    let ring = row.ring()?;
-    let sender = event.identity.to_hex();
-    let members = members_of(pool, id).await?;
-    if !members.iter().any(|m| m.identity == sender) {
-        return Err(refuse(CantDoReason::IsNotYourOrder));
-    }
-    commit.verify(&ring, &event.identity).map_err(|e| match e {
-        RingMessageError::Commit(_) => refuse(CantDoReason::InvalidSignature),
-        _ => refuse(CantDoReason::InvalidParameters),
-    })?;
 
     let stored = sqlx::query(
         "UPDATE ring_members SET commit_sig = ? \
@@ -795,18 +913,21 @@ async fn ring_commit_action(
     )
     .bind(&commit.signature)
     .bind(id.to_string())
-    .bind(&sender)
+    .bind(&seated.member().identity)
     .execute(pool)
     .await
     .map_err(db_err)?;
-    if stored.rows_affected() != 1 {
-        return Err(refuse(CantDoReason::NotAllowedByStatus));
-    }
 
+    let ring = seated.ring;
     let members = members_of(pool, id).await?;
     if members.iter().any(|member| member.commit_sig.is_none()) {
+        if stored.rows_affected() != 1 {
+            return Err(refuse(CantDoReason::NotAllowedByStatus));
+        }
         return Ok(());
     }
+    // Every commit is in. From here on a commit sent again does what the last one did, should
+    // this instance have stopped right after storing that one.
     if ring.terms.bond_sat > 0 {
         // Bonds first: nobody is told to open until every member's bond is locked.
         if advance(pool, id, &[COMMITTING], BONDING).await? {
@@ -815,14 +936,61 @@ async fn ring_commit_action(
         return Ok(());
     }
     // Only the handler that moves the ring to `open` sends the commits out.
-    if !advance(pool, id, &[COMMITTING], OPEN).await? {
-        return Ok(());
+    let half = half_over(&ring, ring.window_ends_at());
+    if open_in_time(pool, id, COMMITTING, half, clock).await? {
+        return send_open(id, &ring, &members).await;
     }
-    send_open(id, &ring, &members).await
+    // Too late to open: the ring ends here, and no member failed another. One that another
+    // handler has opened is not in `committing` any more, and stays open.
+    if close(pool, id, &[COMMITTING], PARTIAL, clock()).await? {
+        sync_order_event(ctx, id).await;
+    }
+    Ok(())
 }
 
-/// Sends every member's commit to every member: the signal to open.
-async fn send_open(id: Uuid, ring: &Ring, members: &[Member]) -> Result<(), MostroError> {
+/// Tells a member of a ring past its commits again what this instance last had to tell it:
+///
+/// - while the ring collects bonds, its bond invoice, unless the bond was seen paid;
+/// - while the ring is open and its window goes on, every member's commit: the signal to open;
+/// - once the ring is over, the closing report, or the cancel of a ring whose bonds were not all
+///   paid.
+///
+/// Refused with `NotAllowedByStatus` when it is none of these.
+async fn tell_again(
+    pool: &SqlitePool,
+    id: Uuid,
+    seated: &Seated,
+    now: u64,
+) -> Result<(), MostroError> {
+    let (ring, member) = (&seated.ring, seated.member());
+    let (action, payload) = match seated.status.as_str() {
+        BONDING => {
+            let invoice = liquidity_bond::unpaid_invoice(pool, RING, id, &member.identity)
+                .await?
+                .ok_or(refuse(CantDoReason::NotAllowedByStatus))?;
+            let invoice = RingInvoice {
+                ring_id: ring.id(),
+                invoice,
+            };
+            (Action::RingBondInvoice, Some(RingPayload::Invoice(invoice)))
+        }
+        OPEN if seated.is_open(now) => {
+            let open = open_signal(ring, &seated.members)?;
+            (Action::RingOpen, Some(RingPayload::Open(open)))
+        }
+        SUCCESS | PARTIAL => {
+            let bonds = liquidity_bond::of_order(pool, RING, id).await?;
+            let closed = closing_report(ring, &seated.members, &bonds);
+            (Action::RingClosed, Some(RingPayload::Closed(closed)))
+        }
+        CANCELED => (Action::Canceled, None),
+        _ => return Err(refuse(CantDoReason::NotAllowedByStatus)),
+    };
+    tell(&member.trade_pubkey, None, id, action, payload).await
+}
+
+/// Every member's commit, as every member is sent them: the signal to open.
+fn open_signal(ring: &Ring, members: &[Member]) -> Result<RingOpen, MostroError> {
     let mut commits = Vec::with_capacity(members.len());
     for member in members {
         let signature = member
@@ -834,10 +1002,15 @@ async fn send_open(id: Uuid, ring: &Ring, members: &[Member]) -> Result<(), Most
             signature,
         });
     }
-    let open = RingOpen {
+    Ok(RingOpen {
         ring_id: ring.id(),
         commits,
-    };
+    })
+}
+
+/// Sends every member the signal to open.
+async fn send_open(id: Uuid, ring: &Ring, members: &[Member]) -> Result<(), MostroError> {
+    let open = open_signal(ring, members)?;
     for member in members {
         let payload = RingPayload::Open(open.clone());
         tell(
@@ -877,7 +1050,8 @@ type Clock<'a> = &'a (dyn Fn() -> u64 + Sync);
 ///    already locked go back. The time to pay is an hour from the first bond, and never past
 ///    half of the ring's window, so that the members have the other half to open in. The
 ///    invoices cannot be paid any longer than that either. Bonds that are all locked, but seen
-///    so only more than [`BONDS_SEEN_LATE_SECS`] after that, cancel the ring too.
+///    so only more than [`BONDS_SEEN_LATE_SECS`] after that, or once half of the window is over,
+///    cancel the ring too.
 async fn bonding_step(
     pool: &SqlitePool,
     node: &dyn LightningBackend,
@@ -901,8 +1075,8 @@ async fn bonding_step(
         .map(|bond| u64::try_from(bond.created_at).unwrap_or(0))
         .min()
         .unwrap_or_else(clock);
-    let halfway = window_end.saturating_sub(ring.terms.open_window_secs.div_ceil(2));
-    let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(halfway);
+    let half = half_over(&ring, window_end);
+    let pay_by = started.saturating_add(BOND_PAY_WINDOW_SECS).min(half);
     if clock() < pay_by {
         let description = format!("bipnip ring bond {}", &ring_id[..16]);
         for member in &members {
@@ -954,7 +1128,7 @@ async fn bonding_step(
     // Only if they were seen in time: when the node could not be asked for longer than that, the
     // members have lost part of the half they open in. The ring is canceled below, and the bonds
     // go back.
-    if all_locked && seen < window_end && seen <= pay_by.saturating_add(BONDS_SEEN_LATE_SECS) {
+    if all_locked && seen < half && seen <= pay_by.saturating_add(BONDS_SEEN_LATE_SECS) {
         for (place, member) in members.iter().enumerate() {
             let next = &members[(place + 1) % members.len()];
             let before = liquidity_bond::channels_between(
@@ -970,12 +1144,9 @@ async fn bonding_step(
                 .ok_or_else(|| broken("a member of a bonded ring has no bond"))?;
             liquidity_bond::note_graph_before(pool, bond.id, &before).await?;
         }
-        // The graph may have taken what was left of a short window.
-        if clock() < window_end {
-            if advance(pool, id, &[BONDING], OPEN).await? {
-                send_open(id, &ring, &members).await?;
-            }
-            return Ok(());
+        // The graph may have taken what was left of the first half.
+        if open_in_time(pool, id, BONDING, half, clock).await? {
+            return send_open(id, &ring, &members).await;
         }
     }
 
@@ -1110,32 +1281,9 @@ async fn ring_bond_claim_action(
     liquidity_bond::claim(pool, RING, id, &sender, &claim.invoice, now()).await
 }
 
-/// The ring, its members and the sender's place among them, for a ring that is open and whose
-/// window has not ended.
-async fn open_ring(
-    pool: &SqlitePool,
-    id: Uuid,
-    event: &UnwrappedMessage,
-) -> Result<(Ring, Vec<Member>, usize), MostroError> {
-    let row = offer_by_id(pool, id)
-        .await?
-        .ok_or(refuse(CantDoReason::NotFound))?;
-    let window_over = row.window_ends_at.is_none_or(|end| now() as i64 >= end);
-    if row.status != OPEN || window_over {
-        return Err(refuse(CantDoReason::NotAllowedByStatus));
-    }
-    let ring = row.ring()?;
-    let members = members_of(pool, id).await?;
-    let sender = event.identity.to_hex();
-    let place = members
-        .iter()
-        .position(|m| m.identity == sender)
-        .ok_or(refuse(CantDoReason::IsNotYourOrder))?;
-    Ok((ring, members, place))
-}
-
-/// A member reports the channel it opened to the next member. Recorded once, as a claim, and
-/// passed on to that member, whose node is the judge of it.
+/// A member reports the channel it opened to the next member. Recorded once, as a claim, while
+/// the ring is open, and passed on to that member, whose node is the judge of it. The same report
+/// sent again is answered, and changes nothing ([`report_again`]).
 async fn ring_edge_opened_action(
     ctx: &AppContext,
     msg: Message,
@@ -1149,36 +1297,42 @@ async fn ring_edge_opened_action(
     };
     edge.validate()
         .map_err(|_| refuse(CantDoReason::InvalidParameters))?;
-    let (ring, members, place) = open_ring(pool, id, event).await?;
-    if edge.ring_id != ring.id() {
+    let seated = seated(pool, id, event).await?;
+    let now = now();
+    let outpoint = edge.channel_point();
+    let same_ring = edge.ring_id == seated.ring.id();
+    if same_ring && seated.member().reported().as_ref() == Some(&outpoint) {
+        return report_again(pool, id, &seated, payload, now).await;
+    }
+    if !seated.is_open(now) {
+        return Err(refuse(CantDoReason::NotAllowedByStatus));
+    }
+    if !same_ring {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
     // One channel is one member's opening: an outpoint another member reported is refused.
-    let outpoint = format!("{}:{}", edge.funding_txid, edge.output_index);
-    let someone_elses = members
-        .iter()
-        .enumerate()
-        .any(|(other, member)| other != place && member.reported().as_ref() == Some(&outpoint));
-    if someone_elses {
+    let mut reports = seated.members.iter().map(Member::reported);
+    if reports.any(|reported| reported.as_ref() == Some(&outpoint)) {
         return Err(refuse(CantDoReason::InvalidParameters));
     }
     let recorded = sqlx::query(
         "UPDATE ring_members SET edge_txid = ?, edge_index = ? \
-         WHERE ring_offer_id = ? AND identity = ? AND edge_txid IS NULL",
+         WHERE ring_offer_id = ? AND identity = ? AND edge_txid IS NULL \
+         AND EXISTS (SELECT 1 FROM ring_offers r WHERE r.id = ring_members.ring_offer_id \
+         AND r.status = 'open')",
     )
     .bind(&edge.funding_txid)
     .bind(i64::from(edge.output_index))
     .bind(id.to_string())
-    .bind(&members[place].identity)
+    .bind(&seated.member().identity)
     .execute(pool)
     .await
     .map_err(db_err)?;
     if recorded.rows_affected() != 1 {
         return Err(refuse(CantDoReason::NotAllowedByStatus));
     }
-    let next = &members[(place + 1) % members.len()];
     tell(
-        &next.trade_pubkey,
+        &seated.next().trade_pubkey,
         None,
         id,
         Action::RingEdgeOpened,
@@ -1187,13 +1341,92 @@ async fn ring_edge_opened_action(
     .await
 }
 
+/// When a repeated channel report last went on, by ring and reporting member. In memory only: after a
+/// restart one more goes out.
+#[derive(Default)]
+struct PassedOn(Mutex<HashMap<(Uuid, String), u64>>);
+
+static PASSED_ON: LazyLock<PassedOn> = LazyLock::new(PassedOn::default);
+
+impl PassedOn {
+    /// True when `member`'s repeat may go on at `now`, which is then noted.
+    fn may_go(&self, ring: Uuid, member: &str, now: u64) -> bool {
+        let mut passed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        passed.retain(|_, at| now < at.saturating_add(REPORT_AGAIN_SECS));
+        match passed.entry((ring, member.to_string())) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(place) => {
+                place.insert(now);
+                true
+            }
+        }
+    }
+}
+
+/// Answers the channel report a member already made. It sends it again until it hears that the
+/// next member confirmed the channel, so one of three messages did not arrive: the report
+/// itself, which that member then never confirms; its confirmation; or the closing report. The
+/// report goes on again once in [`REPORT_AGAIN_SECS`], and other repeats of it are dropped.
+async fn report_again(
+    pool: &SqlitePool,
+    id: Uuid,
+    seated: &Seated,
+    report: &RingPayload,
+    now: u64,
+) -> Result<(), MostroError> {
+    if !seated.is_open(now) {
+        return tell_again(pool, id, seated, now).await;
+    }
+    let (to, action) = if seated.member().edge_verified {
+        (seated.member(), Action::RingEdgeVerified)
+    } else if PASSED_ON.may_go(id, &seated.member().identity, now) {
+        (seated.next(), Action::RingEdgeOpened)
+    } else {
+        return Ok(());
+    };
+    tell(&to.trade_pubkey, None, id, action, Some(report.clone())).await
+}
+
+/// Records that the channel `opener` opened in ring `id` was confirmed; false when that changes
+/// nothing. Not once the verdict has taken the opener's bond: the ring then ends without this
+/// channel. Nor once the ring is over: what its closing report says stays as it was sent.
+async fn confirm(pool: &SqlitePool, id: Uuid, opener: &str) -> Result<bool, MostroError> {
+    let confirmed = sqlx::query(
+        "UPDATE ring_members SET edge_verified = 1 \
+         WHERE ring_offer_id = ? AND identity = ? AND edge_verified = 0 \
+         AND EXISTS (SELECT 1 FROM ring_offers r WHERE r.id = ring_members.ring_offer_id \
+         AND r.status = 'open') \
+         AND NOT EXISTS (SELECT 1 FROM liquidity_bonds b WHERE b.kind = 'ring' \
+         AND b.order_id = ring_members.ring_offer_id \
+         AND b.payer_identity = ring_members.identity \
+         AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited'))",
+    )
+    .bind(id.to_string())
+    .bind(opener)
+    .execute(pool)
+    .await
+    .map_err(db_err)?;
+    Ok(confirmed.rows_affected() == 1)
+}
+
 /// A member confirms the channel the previous member opened to it. Checked: it names the very
 /// outpoint that member reported. The opener is told; when every channel is confirmed the ring
-/// closes as a success.
+/// closes as a success. The same confirmation sent again is refused with `NotAllowedByStatus`
+/// while other channels are not confirmed, and answered with the closing report once the ring is
+/// over. If it was the last one and the ring is still open, it closes the ring.
 async fn ring_edge_verified_action(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
+) -> Result<(), MostroError> {
+    ring_edge_verified_action_at(ctx, msg, event, &now).await
+}
+
+async fn ring_edge_verified_action_at(
+    ctx: &AppContext,
+    msg: Message,
+    event: &UnwrappedMessage,
+    clock: Clock<'_>,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let id = order_id(&msg)?;
@@ -1203,45 +1436,44 @@ async fn ring_edge_verified_action(
     };
     edge.validate()
         .map_err(|_| refuse(CantDoReason::InvalidParameters))?;
-    let (ring, members, place) = open_ring(pool, id, event).await?;
-    if edge.ring_id != ring.id() {
-        return Err(refuse(CantDoReason::InvalidParameters));
-    }
-    let n = members.len();
-    let opener = &members[(place + n - 1) % n];
-    let reported = opener.edge_txid.as_deref() == Some(edge.funding_txid.as_str())
-        && opener.edge_index == Some(i64::from(edge.output_index));
-    if !reported {
-        return Err(refuse(CantDoReason::InvalidParameters));
-    }
-    // Not once the verdict has taken the opener's bond: the ring then ends without this channel.
-    let confirmed = sqlx::query(
-        "UPDATE ring_members SET edge_verified = 1 \
-         WHERE ring_offer_id = ? AND identity = ? AND edge_verified = 0 \
-         AND NOT EXISTS (SELECT 1 FROM liquidity_bonds b WHERE b.kind = 'ring' \
-         AND b.order_id = ring_members.ring_offer_id \
-         AND b.payer_identity = ring_members.identity \
-         AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited'))",
-    )
-    .bind(id.to_string())
-    .bind(&opener.identity)
-    .execute(pool)
-    .await
-    .map_err(db_err)?;
-    if confirmed.rows_affected() != 1 {
+    let seated = seated(pool, id, event).await?;
+    let now = clock();
+    let opener = seated.previous();
+    let same_channel = edge.ring_id == seated.ring.id()
+        && opener.reported().as_ref() == Some(&edge.channel_point());
+    let confirmed = if seated.is_open(now) {
+        if !same_channel {
+            return Err(refuse(CantDoReason::InvalidParameters));
+        }
+        confirm(pool, id, &opener.identity).await?
+    } else if !same_channel || !opener.edge_verified {
         return Err(refuse(CantDoReason::NotAllowedByStatus));
+    } else if seated.status != OPEN {
+        return tell_again(pool, id, &seated, now).await;
+    } else {
+        // Its window is over: nothing is confirmed any more, but the ring can still be closed.
+        false
+    };
+    if confirmed {
+        tell(
+            &opener.trade_pubkey,
+            None,
+            id,
+            Action::RingEdgeVerified,
+            Some(payload.clone()),
+        )
+        .await?;
     }
-    tell(
-        &opener.trade_pubkey,
-        None,
-        id,
-        Action::RingEdgeVerified,
-        Some(payload.clone()),
-    )
-    .await?;
-
-    let all = members_of(pool, id).await?.iter().all(|m| m.edge_verified);
-    if all && close(pool, id, SUCCESS, now()).await? {
+    let members = members_of(pool, id).await?;
+    if members.iter().any(|member| !member.edge_verified) {
+        if !confirmed {
+            return Err(refuse(CantDoReason::NotAllowedByStatus));
+        }
+        return Ok(());
+    }
+    // Every channel is confirmed. A confirmation sent again does what the last one did, should
+    // this instance have stopped right after storing that one.
+    if close(pool, id, &[OPEN], SUCCESS, now).await? {
         // Every channel is there: every bond goes back.
         release_bonds_now(pool, id).await;
         sync_order_event(ctx, id).await;
@@ -1249,57 +1481,85 @@ async fn ring_edge_verified_action(
     Ok(())
 }
 
-/// Ends a ring that has a roster as `to` (`success` or `partial`) and tells every member which
-/// channels were confirmed and whose bond was taken. Does nothing if the ring was already over,
-/// and never ends a ring with a taken bond as a success: nobody could claim it. The bonds
-/// themselves are decided before this is called ([`judge`]); this only reports them.
-async fn close(pool: &SqlitePool, id: Uuid, to: &str, now: u64) -> Result<bool, MostroError> {
-    // Members can claim once the ring is closed: the status changes together with the start of
-    // the window, or neither does.
-    let mut tx = pool.begin().await.map_err(db_err)?;
-    let closed = sqlx::query(
-        "UPDATE ring_offers SET status = ?1 WHERE id = ?2 AND status IN ('open', 'committing') \
-         AND (?1 != 'success' OR NOT EXISTS (SELECT 1 FROM liquidity_bonds b \
-         WHERE b.kind = 'ring' AND b.order_id = ring_offers.id \
-         AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited')))",
-    )
-    .bind(to)
-    .bind(id.to_string())
-    .execute(&mut *tx)
-    .await
-    .map_err(db_err)?;
-    if closed.rows_affected() != 1 {
-        return Ok(false);
-    }
-    liquidity_bond::restart_claim_window(&mut tx, RING, id, now).await?;
-    tx.commit().await.map_err(db_err)?;
-
-    let row = offer_by_id(pool, id)
-        .await?
-        .ok_or_else(|| broken("a ring vanished while closing"))?;
-    let members = members_of(pool, id).await?;
-    let verified = members
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| m.edge_verified)
-        .map(|(position, _)| position as u8)
-        .collect();
-    let bonds = liquidity_bond::of_order(pool, RING, id).await?;
-    let slashed = members
-        .iter()
-        .enumerate()
-        .filter(|(_, member)| {
+/// What every member is told when a ring is over: whose channel was confirmed, and whose bond was
+/// taken. The rows it is made from do not change any more once the ring is closed.
+fn closing_report(ring: &Ring, members: &[Member], bonds: &[liquidity_bond::Bond]) -> RingClosed {
+    let positions = |of: &dyn Fn(&Member) -> bool| {
+        let places = members.iter().enumerate();
+        places
+            .filter(|(_, member)| of(member))
+            .map(|(position, _)| position as u8)
+            .collect()
+    };
+    RingClosed {
+        ring_id: ring.id(),
+        verified: positions(&|member| member.edge_verified),
+        slashed: positions(&|member| {
             bonds
                 .iter()
                 .any(|bond| bond.payer_identity == member.identity && bond.was_taken())
-        })
-        .map(|(position, _)| position as u8)
-        .collect();
+        }),
+    }
+}
+
+/// Ends a ring that has a roster, from one of `from` as `to` (`success` or `partial`), and tells
+/// every member which channels were confirmed and whose bond was taken. Does nothing if the ring
+/// was in none of them, or if `to` is not how it ended: an open ring is a success exactly when
+/// every channel was confirmed and no bond was taken, which nobody could claim then. The bonds
+/// themselves are decided before this is called ([`judge`]); this only reports them. The end and
+/// this instance's account of each channel are stored together, or neither is: a ring that has
+/// ended is not looked at again.
+async fn close(
+    pool: &SqlitePool,
+    id: Uuid,
+    from: &[&str],
+    to: &str,
+    now: u64,
+) -> Result<bool, MostroError> {
+    // Members can claim once the ring is closed: the status changes together with the start of
+    // the window, or neither does.
+    let mut tx = pool.begin().await.map_err(db_err)?;
+    // The state it ends from. The update finds it, not a read before the update: a transaction
+    // that reads first fails when another one writes in between.
+    let mut ended = None;
+    for state in from {
+        let closed = sqlx::query(
+            "UPDATE ring_offers SET status = ?1 WHERE id = ?2 AND status = ?3 \
+             AND ((?1 = 'success') = (ring_offers.status = 'open' \
+             AND NOT EXISTS (SELECT 1 FROM ring_members m WHERE m.ring_offer_id = ring_offers.id \
+             AND m.edge_verified = 0) \
+             AND NOT EXISTS (SELECT 1 FROM liquidity_bonds b \
+             WHERE b.kind = 'ring' AND b.order_id = ring_offers.id \
+             AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited'))))",
+        )
+        .bind(to)
+        .bind(id.to_string())
+        .bind(*state)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+        if closed.rows_affected() == 1 {
+            ended = Some(*state);
+            break;
+        }
+    }
+    let Some(ended) = ended else {
+        return Ok(false);
+    };
+    liquidity_bond::restart_claim_window(&mut tx, RING, id, now).await?;
+
+    // Read after the status has changed: no channel is confirmed any more ([`confirm`]).
+    let row = offer_by_id(&mut *tx, id)
+        .await?
+        .ok_or_else(|| broken("a ring vanished while closing"))?;
+    let members = members_of(&mut *tx, id).await?;
+    let bonds = liquidity_bond::of_order(&mut *tx, RING, id).await?;
     let ring = row.ring()?;
     // This instance's account of each edge, for announced rings: opened when the receiver
     // confirmed it or the bond was given back, missing otherwise. A bond with a recipient was
-    // to be taken: the channel was missing, even if the payment had gone back by then.
-    if ring.terms.announce {
+    // to be taken: the channel was missing, even if the payment had gone back by then. A ring
+    // that never opened has no such account: no member was told to open a channel.
+    if ring.terms.announce && ended == OPEN {
         for (place, member) in members.iter().enumerate() {
             let next = &members[(place + 1) % members.len()];
             let bond = bonds
@@ -1319,16 +1579,12 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str, now: u64) -> Result<bool, 
                 },
                 outpoint: member.reported().filter(|_| member.edge_verified),
             };
-            if let Err(e) = liquidity_outcome::queue(pool, &decided, now).await {
-                tracing::warn!("ring {id}: outcome not kept: {e}");
-            }
+            liquidity_outcome::queue(&mut *tx, &decided, now).await?;
         }
     }
-    let closed = RingClosed {
-        ring_id: ring.id(),
-        verified,
-        slashed,
-    };
+    tx.commit().await.map_err(db_err)?;
+
+    let closed = closing_report(&ring, &members, &bonds);
     for member in &members {
         let payload = RingPayload::Closed(closed.clone());
         tell(
@@ -1341,6 +1597,18 @@ async fn close(pool: &SqlitePool, id: Uuid, to: &str, now: u64) -> Result<bool, 
         .await?;
     }
     Ok(true)
+}
+
+/// Ends a ring whose window is over. With every channel confirmed it is a success, and every bond
+/// goes back: this instance then stopped right after it stored the last confirmation, before it
+/// could close the ring. Otherwise it is closed as `partial`, once its bonds are decided.
+async fn close_overdue(pool: &SqlitePool, id: Uuid, now: u64) -> Result<(), MostroError> {
+    if close(pool, id, &[OPEN], SUCCESS, now).await? {
+        release_bonds_now(pool, id).await;
+    } else if bonds_decided(pool, id).await? {
+        close(pool, id, &[OPEN, COMMITTING], PARTIAL, now).await?;
+    }
+    Ok(())
 }
 
 /// A cancel while slots are still open. The creator withdraws the ring, and every member is
@@ -1556,9 +1824,9 @@ async fn ids(
 ///
 /// 1. rings whose slots did not fill before their expiry become `expired`, and the members that
 ///    had joined are told;
-/// 2. rings whose window has ended are closed as `partial`, and every member is told which
-///    channels were confirmed (the channels that were opened stand); a ring with bonds only once
-///    [`bond_pass`] has decided them and the node has settled those that are taken;
+/// 2. rings whose window has ended are closed ([`close_overdue`]), and every member is told which
+///    channels were confirmed (the channels that were opened stand). A ring that cannot be closed
+///    does not hold up the others, and the error is returned at the end;
 /// 3. order events that are behind are brought up to date, stopping at the first failure.
 async fn housekeeping_pass_with<F, Fut>(
     pool: &SqlitePool,
@@ -1592,9 +1860,11 @@ where
         now as i64,
     )
     .await?;
+    let mut outcome = Ok(());
     for id in overdue {
-        if bonds_decided(pool, id).await? {
-            close(pool, id, PARTIAL, now).await?;
+        if let Err(e) = close_overdue(pool, id, now).await {
+            tracing::warn!("ring {id}: not closed ({e}); the next pass retries");
+            outcome = Err(e);
         }
     }
 
@@ -1617,7 +1887,7 @@ where
         };
         sync_order_event_with(pool, keys, id, now, &mut send).await?;
     }
-    Ok(())
+    outcome
 }
 
 /// The part of housekeeping that needs this instance's node, at `now`:
@@ -1718,10 +1988,7 @@ async fn judge_and_close(
     now: u64,
 ) -> Result<(), MostroError> {
     judge(pool, node, id, now).await?;
-    if bonds_decided(pool, id).await? {
-        close(pool, id, PARTIAL, now).await?;
-    }
-    Ok(())
+    close_overdue(pool, id, now).await
 }
 
 /// True when [`bond_pass`] has something to do, so an instance without bonds never connects to
@@ -1752,7 +2019,7 @@ pub async fn bond_pass_now(ctx: &AppContext) {
         // Rings and leases are passed over separately: a problem with one does not hold up
         // the other.
         if let Err(e) = crate::app::lease::bond_pass(pool, &*node, now()).await {
-            tracing::warn!("lease bonds: pass ended early ({e}); the next one continues");
+            tracing::warn!("lease bonds: pass not completed ({e}); the next one continues");
         }
         bond_pass(pool, &*node, &now).await
     };
@@ -1786,6 +2053,8 @@ mod tests {
     use mostro_core::ring_message::{RingCommit, RingEdge};
     use secp256k1::{Secp256k1, SecretKey};
     use sqlx::sqlite::SqlitePoolOptions;
+    use sqlx::AssertSqlSafe;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     /// A node runner: an identity key, a trade key, and a node key the identity is bound to.
@@ -2094,6 +2363,53 @@ mod tests {
         party.send(ctx, Some(id), Action::RingCommit, commit).await
     }
 
+    /// As [`commit`], when this instance's clock says `now`.
+    async fn commit_at(
+        ctx: &AppContext,
+        id: Uuid,
+        party: &Party,
+        ring: &Ring,
+        now: u64,
+    ) -> Result<(), MostroError> {
+        commit_by(ctx, id, party, ring, &|| now).await
+    }
+
+    /// As [`commit`], by this clock.
+    async fn commit_by(
+        ctx: &AppContext,
+        id: Uuid,
+        party: &Party,
+        ring: &Ring,
+        clock: Clock<'_>,
+    ) -> Result<(), MostroError> {
+        let commit = RingPayload::Commit(RingCommit::sign(ring, &party.identity));
+        let payload = Some(Payload::Ring(commit));
+        let msg = Message::new_order(Some(id), Some(7), None, Action::RingCommit, payload);
+        let event = UnwrappedMessage {
+            message: msg.clone(),
+            signature: None,
+            sender: party.trade.public_key(),
+            identity: party.identity.public_key(),
+            created_at: Timestamp::now(),
+        };
+        ring_commit_at(ctx, msg, &event, clock).await
+    }
+
+    /// What this instance will publish about the channels of `ring`, one result per channel owed.
+    async fn outcomes_of(ctx: &AppContext, ring: &Ring) -> Vec<String> {
+        sqlx::query_scalar("SELECT result FROM liquidity_outcomes WHERE subject = ?")
+            .bind(ring.id())
+            .fetch_all(ctx.pool())
+            .await
+            .unwrap()
+    }
+
+    /// The commits as stored, in roster order.
+    async fn stored_commits(ctx: &AppContext, id: Uuid) -> Vec<Option<String>> {
+        let members = members_of(ctx.pool(), id).await.unwrap();
+        members.into_iter().map(|m| m.commit_sig).collect()
+    }
+
     /// A full ring with every commit in.
     async fn opened(ctx: &AppContext, parties: &[Party]) -> (Uuid, Ring) {
         let (id, ring) = filled(ctx, parties).await;
@@ -2129,9 +2445,11 @@ mod tests {
                 assert_eq!(other.count(Action::RingOpen).await, 0, "after {n} commits");
             }
             commit(&ctx, id, party, &ring).await.unwrap();
-            // A repeat changes nothing.
-            let again = commit(&ctx, id, party, &ring).await;
-            assert_eq!(refused(again), CantDoReason::NotAllowedByStatus);
+            // A repeat changes nothing, and there is nothing to tell while others have to sign.
+            if n + 1 < parties.len() {
+                let again = commit(&ctx, id, party, &ring).await;
+                assert_eq!(refused(again), CantDoReason::NotAllowedByStatus);
+            }
         }
         assert_eq!(status(&ctx, id).await, OPEN);
         let (_, keys) = match &parties[0].got(Action::RingRoster).await[0] {
@@ -2162,10 +2480,12 @@ mod tests {
                 receiver.got(Action::RingEdgeOpened).await.last(),
                 Some(&report)
             );
-            let again = opener
-                .send(&ctx, Some(id), Action::RingEdgeOpened, Some(report.clone()))
+            // It has that one channel to report.
+            let other = Some(edge(&ring, position as u8 + 11));
+            let second = opener
+                .send(&ctx, Some(id), Action::RingEdgeOpened, other)
                 .await;
-            assert_eq!(refused(again), CantDoReason::NotAllowedByStatus);
+            assert_eq!(refused(second), CantDoReason::NotAllowedByStatus);
 
             assert_eq!(parties[0].count(Action::RingClosed).await, 0);
             receiver
@@ -2355,6 +2675,442 @@ mod tests {
             refused(commit(&ctx, filling, &parties[0], &ring).await),
             CantDoReason::NotAllowedByStatus
         );
+    }
+
+    #[tokio::test]
+    async fn a_ring_that_never_opened_says_nothing_about_its_members() {
+        let ctx = ctx().await;
+        // The last member takes its slot and keeps its commit back.
+        let parties = [Party::new(), Party::new(), Party::new()];
+        let (id, ring) = filled(&ctx, &parties).await;
+        for party in &parties[..2] {
+            commit(&ctx, id, party, &ring).await.unwrap();
+        }
+        pass_at(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        for party in &parties {
+            assert_eq!(party.count(Action::RingOpen).await, 0);
+            assert!(closed_of(party).await.verified.is_empty());
+        }
+        assert!(outcomes_of(&ctx, &ring).await.is_empty());
+
+        // One that opened and ran out is another matter: every member owed a channel.
+        let parties = [Party::new(), Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        pass_at(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(outcomes_of(&ctx, &ring).await, ["missing"; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_ring_opens_in_the_first_half_of_its_window_or_not_at_all() {
+        let ctx = ctx().await;
+        // The last commit a second before half of the window is over, then on the second.
+        for (late, ends_as) in [(false, OPEN), (true, PARTIAL)] {
+            let parties = [Party::new(), Party::new(), Party::new()];
+            let (id, ring) = filled(&ctx, &parties).await;
+            for party in &parties[..2] {
+                commit(&ctx, id, party, &ring).await.unwrap();
+            }
+            let half = ring.created_at + ring.terms.open_window_secs / 2;
+            let at = half - u64::from(!late);
+            commit_at(&ctx, id, &parties[2], &ring, at).await.unwrap();
+            assert_eq!(status(&ctx, id).await, ends_as, "{late}");
+            for party in &parties {
+                let opens = party.count(Action::RingOpen).await;
+                let closed = party.count(Action::RingClosed).await;
+                assert_eq!((opens, closed), if late { (0, 1) } else { (1, 0) });
+            }
+            assert!(outcomes_of(&ctx, &ring).await.is_empty());
+        }
+
+        // A ring that has opened meanwhile is not ended by a commit that comes that late.
+        let parties = [Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        let end = ring.window_ends_at();
+        assert!(!close(ctx.pool(), id, &[COMMITTING], PARTIAL, end)
+            .await
+            .unwrap());
+        assert_eq!(status(&ctx, id).await, OPEN);
+    }
+
+    #[tokio::test]
+    async fn a_commit_sent_again_is_answered_with_what_the_member_missed() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        let stored = stored_commits(&ctx, id).await;
+
+        // The signal to open, to the member that asks and nobody else.
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        let opens = parties[0].got(Action::RingOpen).await;
+        assert_eq!(opens.len(), 2);
+        assert_eq!(opens[1], opens[0], "the same commits");
+        for other in &parties[1..] {
+            assert_eq!(other.count(Action::RingOpen).await, 1);
+        }
+        // Only for a member's own valid commit.
+        let stranger = Party::new();
+        assert_eq!(
+            refused(commit(&ctx, id, &stranger, &ring).await),
+            CantDoReason::IsNotYourOrder
+        );
+        let forged = Some(RingPayload::Commit(RingCommit::sign(
+            &ring,
+            &parties[1].identity,
+        )));
+        let result = parties[0]
+            .send(&ctx, Some(id), Action::RingCommit, forged)
+            .await;
+        assert_eq!(refused(result), CantDoReason::InvalidSignature);
+
+        // Nobody is told to open once the window is over, though the ring is not closed yet.
+        let end = ring.window_ends_at();
+        assert_eq!(
+            refused(commit_at(&ctx, id, &parties[0], &ring, end).await),
+            CantDoReason::NotAllowedByStatus
+        );
+        assert_eq!(parties[0].count(Action::RingOpen).await, 2);
+
+        // Then the closing report.
+        pass_at(&ctx, end).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        let closed = parties[0].got(Action::RingClosed).await;
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[1], closed[0], "the same report");
+        assert_eq!(parties[1].count(Action::RingClosed).await, 1);
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(stored_commits(&ctx, id).await, stored);
+    }
+
+    #[tokio::test]
+    async fn a_first_commit_that_comes_after_the_end_of_the_ring_is_told_so_and_not_kept() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new()];
+        let (id, ring) = filled(&ctx, &parties).await;
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        pass_at(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        let stored = stored_commits(&ctx, id).await;
+
+        commit(&ctx, id, &parties[1], &ring).await.unwrap();
+        let closed = parties[1].got(Action::RingClosed).await;
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[1], closed[0], "the same report");
+        assert_eq!(parties[1].count(Action::RingOpen).await, 0);
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        assert_eq!(stored_commits(&ctx, id).await, stored);
+    }
+
+    #[tokio::test]
+    async fn a_commit_sent_again_opens_a_ring_whose_last_commit_was_only_stored() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new(), Party::new()];
+        let (id, ring) = filled(&ctx, &parties).await;
+        for party in &parties[..2] {
+            commit(&ctx, id, party, &ring).await.unwrap();
+        }
+        // This instance stopped right after it had stored the last commit.
+        let last = RingCommit::sign(&ring, &parties[2].identity);
+        sqlx::query("UPDATE ring_members SET commit_sig = ? WHERE identity = ?")
+            .bind(&last.signature)
+            .bind(parties[2].identity.public_key().to_hex())
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        assert_eq!(status(&ctx, id).await, COMMITTING);
+
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        assert_eq!(status(&ctx, id).await, OPEN);
+        for party in &parties {
+            assert_eq!(party.count(Action::RingOpen).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_channel_report_sent_again_is_answered_with_what_was_missed() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        let (opener, receiver, third) = (
+            at(&parties, &ring, 0),
+            at(&parties, &ring, 1),
+            at(&parties, &ring, 2),
+        );
+        let what = edge(&ring, 1);
+
+        // Not confirmed yet: the next member may not have heard of the channel. It is told again,
+        // but not each time the opener repeats itself.
+        for _ in 0..5 {
+            report(&ctx, id, opener, Action::RingEdgeOpened, what.clone()).await;
+        }
+        let heard = receiver.got(Action::RingEdgeOpened).await;
+        assert_eq!(heard, vec![what.clone(); 2]);
+        assert_eq!(opener.count(Action::RingEdgeVerified).await, 0);
+
+        // Confirmed: the opener did not hear of that.
+        report(&ctx, id, receiver, Action::RingEdgeVerified, what.clone()).await;
+        report(&ctx, id, opener, Action::RingEdgeOpened, what.clone()).await;
+        let heard = opener.got(Action::RingEdgeVerified).await;
+        assert_eq!(heard, vec![what.clone(); 2]);
+        assert_eq!(receiver.count(Action::RingEdgeOpened).await, 2);
+        for party in &parties {
+            assert_eq!(party.count(Action::RingClosed).await, 0);
+        }
+
+        // Over: both get the closing report again, whichever report they repeat.
+        pass_at(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        report(&ctx, id, opener, Action::RingEdgeOpened, what.clone()).await;
+        report(&ctx, id, receiver, Action::RingEdgeVerified, what.clone()).await;
+        for party in [opener, receiver] {
+            let closed = party.got(Action::RingClosed).await;
+            assert_eq!(closed.len(), 2);
+            assert_eq!(closed[1], closed[0], "the same report");
+        }
+        assert_eq!(third.count(Action::RingClosed).await, 1);
+
+        // A report that this instance does not have comes too late, and so does a confirmation.
+        for (who, action, what) in [
+            (third, Action::RingEdgeOpened, edge(&ring, 3)),
+            (opener, Action::RingEdgeOpened, edge(&ring, 9)),
+            (third, Action::RingEdgeVerified, what.clone()),
+            (receiver, Action::RingEdgeVerified, edge(&ring, 9)),
+        ] {
+            let late = who.send(&ctx, Some(id), action, Some(what)).await;
+            assert_eq!(refused(late), CantDoReason::NotAllowedByStatus);
+        }
+        assert_eq!(third.count(Action::RingClosed).await, 1);
+    }
+
+    #[test]
+    fn one_repeat_of_a_channel_report_goes_on_in_a_minute() {
+        let passed = PassedOn::default();
+        let (ring, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let later = |secs: u64| 1_000 + secs;
+        assert!(passed.may_go(ring, "a", later(0)));
+        assert!(!passed.may_go(ring, "a", later(0)));
+        assert!(!passed.may_go(ring, "a", later(REPORT_AGAIN_SECS - 1)));
+        // Each member of each ring has its own minute.
+        assert!(passed.may_go(ring, "b", later(1)));
+        assert!(passed.may_go(other, "a", later(1)));
+        // It counts from the repeat that went on, not from those that were dropped.
+        assert!(passed.may_go(ring, "a", later(REPORT_AGAIN_SECS)));
+        assert!(!passed.may_go(ring, "a", later(2 * REPORT_AGAIN_SECS - 1)));
+        // Nothing older is kept.
+        assert!(passed.may_go(ring, "c", later(10 * REPORT_AGAIN_SECS)));
+        assert_eq!(passed.0.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_confirmation_sent_again_closes_a_ring_whose_last_one_was_only_stored() {
+        enum Recovery {
+            Retry,
+            LateRetry,
+            Housekeeping,
+            BondPass,
+        }
+        for recovery in [
+            Recovery::Retry,
+            Recovery::LateRetry,
+            Recovery::Housekeeping,
+            Recovery::BondPass,
+        ] {
+            let ctx = ctx().await;
+            let parties = [Party::bonded(), Party::new()];
+            let (id, ring, _) = bonded(&ctx, &parties).await;
+            let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+            report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+            report(&ctx, id, b, Action::RingEdgeOpened, edge(&ring, 2)).await;
+            report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+            let end = ring.window_ends_at();
+            let late = Message::new_order(
+                Some(id),
+                Some(7),
+                None,
+                Action::RingEdgeVerified,
+                Some(Payload::Ring(edge(&ring, 2))),
+            );
+            let event = UnwrappedMessage {
+                message: late.clone(),
+                signature: None,
+                sender: a.trade.public_key(),
+                identity: a.identity.public_key(),
+                created_at: Timestamp::from(end),
+            };
+            if matches!(recovery, Recovery::LateRetry) {
+                // The same message cannot record the missing confirmation at the deadline.
+                let result =
+                    ring_edge_verified_action_at(&ctx, late.clone(), &event, &|| end).await;
+                assert_eq!(refused(result), CantDoReason::NotAllowedByStatus);
+            }
+
+            // This instance stops right after storing the last confirmation.
+            let opener = b.identity.public_key().to_hex();
+            assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
+            assert_eq!(status(&ctx, id).await, OPEN);
+
+            match recovery {
+                Recovery::Retry => {
+                    report(&ctx, id, a, Action::RingEdgeVerified, edge(&ring, 2)).await;
+                }
+                Recovery::LateRetry => {
+                    ring_edge_verified_action_at(&ctx, late, &event, &|| end)
+                        .await
+                        .unwrap();
+                }
+                Recovery::Housekeeping => {
+                    pass_at(&ctx, end).await;
+                }
+                Recovery::BondPass => {
+                    bonds_pass(&ctx, end).await;
+                }
+            }
+            assert_eq!(status(&ctx, id).await, SUCCESS);
+            for party in &parties {
+                assert!(closed_of(party).await.is_complete(&ring));
+            }
+            let states = bond_states(&ctx, id, &parties, &ring).await;
+            assert_eq!(states, [liquidity_bond::RELEASED; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ring_without_bonds_whose_last_confirmation_was_only_stored_ends_as_a_success() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        for (party, n) in parties.iter().zip(1..) {
+            report(&ctx, id, party, Action::RingEdgeOpened, edge(&ring, n)).await;
+        }
+        // This instance stops right after storing the last confirmation, and nobody sends one
+        // again before the window ends.
+        for party in &parties {
+            let opener = party.identity.public_key().to_hex();
+            assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
+        }
+        let end = ring.window_ends_at();
+        pass_at(&ctx, end - 1).await;
+        assert_eq!(status(&ctx, id).await, OPEN);
+        // It is not `partial`, whoever asks for that.
+        let from = [OPEN, COMMITTING];
+        assert!(!close(ctx.pool(), id, &from, PARTIAL, end).await.unwrap());
+        pass_at(&ctx, end).await;
+        assert_eq!(status(&ctx, id).await, SUCCESS);
+        assert_eq!(outcomes_of(&ctx, &ring).await, ["opened"; 2]);
+        for party in &parties {
+            assert!(closed_of(party).await.is_complete(&ring));
+        }
+    }
+
+    /// The one rules out the other, whichever comes first. Should the rows still hold both, the
+    /// member that is owed the bond has to be able to claim it.
+    #[tokio::test]
+    async fn a_ring_with_a_taken_bond_ends_as_partial_whatever_was_confirmed() {
+        let ctx = ctx().await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        for party in &parties {
+            let opener = party.identity.public_key().to_hex();
+            assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
+        }
+        sqlx::query("UPDATE liquidity_bonds SET state = ?, node_done = 1 WHERE order_id = ?")
+            .bind(liquidity_bond::SLASHED)
+            .bind(id.to_string())
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        pass_at(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+    }
+
+    #[tokio::test]
+    async fn a_ring_ends_together_with_what_is_published_about_it_and_holds_up_no_other() {
+        let ctx = ctx().await;
+        for by_age in [false, true] {
+            let parties = [[Party::new(), Party::new()], [Party::new(), Party::new()]];
+            let mut rings = Vec::new();
+            for two in &parties {
+                rings.push(opened(&ctx, two).await);
+            }
+            // The pass comes to the ring that cannot be closed first, whether it goes by age or by
+            // order id.
+            let stuck = if by_age || rings[0].0 < rings[1].0 {
+                0
+            } else {
+                1
+            };
+            let end = rings.iter().map(|(_, ring)| ring.window_ends_at()).max();
+            let end = end.unwrap();
+            // What is said about its first channel can be stored, and about its second it cannot.
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE TRIGGER full BEFORE INSERT ON liquidity_outcomes \
+                 WHEN NEW.subject = '{}' \
+                 AND EXISTS (SELECT 1 FROM liquidity_outcomes o WHERE o.subject = NEW.subject) \
+                 BEGIN SELECT RAISE(ABORT, 'full'); END",
+                rings[stuck].1.id()
+            )))
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+            let sent = Sent::default();
+            let pass = housekeeping_pass_with(ctx.pool(), ctx.keys(), end, sender(&sent)).await;
+            assert!(pass.is_err());
+            let (id, ring) = &rings[stuck];
+            assert_eq!(status(&ctx, *id).await, OPEN);
+            assert!(outcomes_of(&ctx, ring).await.is_empty());
+            for party in &parties[stuck] {
+                assert_eq!(party.count(Action::RingClosed).await, 0);
+            }
+            assert_eq!(status(&ctx, rings[1 - stuck].0).await, PARTIAL);
+
+            sqlx::query("DROP TRIGGER full")
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            pass_at(&ctx, end).await;
+            for ((id, ring), two) in rings.iter().zip(&parties) {
+                assert_eq!(status(&ctx, *id).await, PARTIAL);
+                assert_eq!(outcomes_of(&ctx, ring).await, ["missing"; 2]);
+                for party in two {
+                    assert_eq!(party.count(Action::RingClosed).await, 1);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_closing_report_stays_as_it_was_sent() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        let opener = at(&parties, &ring, 0);
+        report(&ctx, id, opener, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        pass_at(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+
+        // The confirmation was accepted a moment before the ring closed, and is written after it.
+        let who = opener.identity.public_key().to_hex();
+        assert!(!confirm(ctx.pool(), id, &who).await.unwrap());
+        report(&ctx, id, opener, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        let closed = opener.got(Action::RingClosed).await;
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[1], closed[0], "the same report");
+
+        // The other member confirms it for the first time now. That is not a confirmation sent
+        // again: it is refused, and the report it got says already that the channel was not.
+        let receiver = at(&parties, &ring, 1);
+        let late = receiver
+            .send(
+                &ctx,
+                Some(id),
+                Action::RingEdgeVerified,
+                Some(edge(&ring, 1)),
+            )
+            .await;
+        assert_eq!(refused(late), CantDoReason::NotAllowedByStatus);
+        assert_eq!(receiver.count(Action::RingClosed).await, 1);
     }
 
     #[tokio::test]
@@ -2885,6 +3641,82 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_commit_sent_again_gets_the_unpaid_bond_invoice_or_the_cancel_again() {
+        let ctx = ctx().await;
+        let node = testing::shared();
+        let parties = [Party::bonded(), Party::new(), Party::new()];
+        let (id, ring, hashes) = bonding(&ctx, &parties).await;
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        let invoices = parties[0].got(Action::RingBondInvoice).await;
+        assert_eq!(invoices.len(), 2);
+        assert_eq!(invoices[1], invoices[0], "the same invoice");
+        for other in &parties[1..] {
+            assert_eq!(other.count(Action::RingBondInvoice).await, 1);
+        }
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await,
+            vec![liquidity_bond::REQUESTED; 3],
+            "one bond each"
+        );
+
+        // Paid and seen: there is nothing to tell until every bond is.
+        node.pay(&hashes[0]);
+        bonds_pass(&ctx, now()).await;
+        assert_eq!(
+            refused(commit(&ctx, id, &parties[0], &ring).await),
+            CantDoReason::NotAllowedByStatus
+        );
+        assert_eq!(parties[0].count(Action::RingBondInvoice).await, 2);
+        node.pay(&hashes[1]);
+        node.pay(&hashes[2]);
+        bonds_pass(&ctx, now()).await;
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        assert_eq!(parties[0].count(Action::RingOpen).await, 2);
+
+        // A bond that was not paid in time cancels the ring.
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, hashes) = bonding(&ctx, &parties).await;
+        node.pay(&hashes[0]);
+        bonds_pass(&ctx, now() + BOND_PAY_WINDOW_SECS + 1).await;
+        assert_eq!(status(&ctx, id).await, CANCELED);
+        commit(&ctx, id, &parties[0], &ring).await.unwrap();
+        assert_eq!(parties[0].count(Action::Canceled).await, 2);
+        assert_eq!(parties[1].count(Action::Canceled).await, 1);
+        assert_eq!(parties[0].count(Action::RingBondInvoice).await, 1);
+        assert_eq!(status(&ctx, id).await, CANCELED);
+    }
+
+    #[tokio::test]
+    async fn a_member_that_is_owed_a_bond_can_hear_of_it_again() {
+        let ctx = ctx().await;
+        let parties = [Party::bonded(), Party::new()];
+        let (id, ring, _) = bonded(&ctx, &parties).await;
+        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+        // a's channel is confirmed; b never opened one.
+        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+        bonds_pass(&ctx, ring.window_ends_at()).await;
+        assert_eq!(status(&ctx, id).await, PARTIAL);
+        let told = closed_of(a).await;
+        assert!(told.owed_a_bond(&ring, 0));
+
+        // Before it claims the bond, and once it has been paid.
+        let told = RingPayload::Closed(told);
+        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+        assert_eq!(a.got(Action::RingClosed).await, vec![told.clone(); 2]);
+        let (invoice, _) = testing::invoice(payout_sat(BOND) * 1_000, 3_600);
+        let claim = claim_with(ring.id(), &invoice).unwrap();
+        report(&ctx, id, a, Action::RingBondClaim, claim).await;
+        bonds_pass(&ctx, now()).await;
+        assert_eq!(
+            bond_states(&ctx, id, &parties, &ring).await[1],
+            liquidity_bond::PAID
+        );
+        commit(&ctx, id, a, &ring).await.unwrap();
+        assert_eq!(a.got(Action::RingClosed).await, vec![told; 3]);
+    }
+
     /// A party whose rings ask for a bond and leave so long to open the channels.
     fn hurried(window_secs: u64) -> Party {
         Party {
@@ -2961,12 +3793,12 @@ mod tests {
     #[tokio::test]
     async fn bonds_locked_in_time_open_the_ring_a_pass_after_the_time_to_pay() {
         let ctx = ctx().await;
-        let parties = [hurried(3_600), Party::new()];
+        let parties = [hurried(48 * 3_600), Party::new()];
         let (id, ring, hashes) = bonding(&ctx, &parties).await;
         for hash in &hashes {
             testing::shared().pay(hash);
         }
-        bonds_pass(&ctx, ring.created_at + 1_800 + 10).await;
+        bonds_pass(&ctx, ring.created_at + 3_600 + 10).await;
         assert_eq!(status(&ctx, id).await, OPEN);
         for party in &parties {
             assert_eq!(party.count(Action::RingOpen).await, 1);
@@ -2978,20 +3810,23 @@ mod tests {
         );
     }
 
-    /// The time to pay is half of the window, or an hour if that is less.
+    /// The time to pay is an hour, or half of the window if that is less.
     #[tokio::test]
-    async fn bonds_seen_locked_a_minute_after_the_time_to_pay_open_the_ring_and_later_cancel_it() {
+    async fn bonds_seen_locked_within_a_minute_and_the_first_half_open_the_ring_or_cancel_it() {
         let ctx = ctx().await;
         let node = testing::shared();
-        for (window, late, opens) in [
-            (3_600, 60, true),
-            (3_600, 61, false),
-            (48 * 3_600, 60, true),
-            (48 * 3_600, 61, false),
-            (48 * 3_600, 48 * 3_600, false),
-            // Regtest allows a window so short that it ends within that minute.
-            (60, 29, true),
-            (60, 30, false),
+        type From = fn(u64, u64) -> u64;
+        let hour: From = |first_bond, _| first_bond + 3_600;
+        let half: From = |_, half| half;
+        for (window, from, late, opens) in [
+            (48 * 3_600, hour, 60, true),
+            (48 * 3_600, hour, 61, false),
+            (48 * 3_600, hour, 48 * 3_600, false),
+            // Half of the window is over within that minute, or before the hour is.
+            (7_260, half, -1, true),
+            (7_260, half, 0, false),
+            (3_600, half, -1, true),
+            (3_600, half, 0, false),
         ] {
             let parties = [hurried(window), Party::new()];
             let (id, ring, hashes) = bonding(&ctx, &parties).await;
@@ -3002,9 +3837,9 @@ mod tests {
                 .await
                 .unwrap();
             let first = bonds.iter().map(|bond| bond.created_at as u64).min();
-            let pay_by = (first.unwrap() + 3_600).min(ring.created_at + window / 2);
+            let from = from(first.unwrap(), ring.created_at + window / 2);
 
-            bonds_pass(&ctx, pay_by + late).await;
+            bonds_pass(&ctx, from.checked_add_signed(late).unwrap()).await;
 
             let (state, bond, hold) = if opens {
                 (OPEN, liquidity_bond::LOCKED, HoldState::Accepted)
@@ -3064,7 +3899,7 @@ mod tests {
         for bond in &bonds[..paid] {
             node.pay(&bond.payment_hash);
         }
-        (id, ring.created_at + window / 2)
+        (id, ring.created_at + (window / 2).min(3_600))
     }
 
     async fn states_of(ctx: &AppContext, id: Uuid) -> Vec<String> {
@@ -3080,11 +3915,11 @@ mod tests {
         let ctx = ctx().await;
         for (window, from_pay_by, slow, paid, state) in [
             // The bonds are seen locked 59 seconds after the time to pay, or 61.
-            (3_600, -1, 30, 2, OPEN),
-            (3_600, -1, 31, 2, CANCELED),
-            // The graph is read before the window ends, or as it ends.
-            (60, 15, 3, 2, OPEN),
-            (60, 14, 4, 2, CANCELED),
+            (48 * 3_600, -1, 30, 2, OPEN),
+            (48 * 3_600, -1, 31, 2, CANCELED),
+            // The graph is read before half of the window is over, or just as it is.
+            (3_600, -17, 4, 2, OPEN),
+            (3_600, -16, 4, 2, CANCELED),
             // One bond is not paid: that is final only if it was asked for after the time to pay.
             (3_600, -1, 5, 1, BONDING),
             (3_600, 0, 5, 1, CANCELED),
@@ -3103,15 +3938,120 @@ mod tests {
         }
     }
 
+    /// Runs `step` beside another writer that gets to the database before each of its turns, and
+    /// keeps it for a second of `time`. Returns when the ring opened, if it did.
+    async fn beside_a_writer(
+        ctx: &AppContext,
+        id: Uuid,
+        time: &AtomicU64,
+        step: impl Future<Output = Result<(), MostroError>>,
+    ) -> Option<u64> {
+        let mut opened = None;
+        let ended = AtomicBool::new(false);
+        let step = async {
+            step.await.unwrap();
+            ended.store(true, Ordering::SeqCst);
+        };
+        // It ends its last turn: dropped while it waits for the pool's one connection, it could
+        // take that along, and the database is gone with it.
+        let writer = async {
+            while !ended.load(Ordering::SeqCst) {
+                let mut held = ctx.pool().acquire().await.unwrap();
+                let row = offer_by_id(&mut *held, id).await.unwrap().unwrap();
+                let at = time.fetch_add(1, Ordering::SeqCst);
+                if row.status == OPEN {
+                    opened.get_or_insert(at);
+                }
+            }
+        };
+        tokio::join!(step, writer);
+        opened
+    }
+
+    /// A ring may end between the look at it and the write of a member's report, which is then
+    /// neither stored nor passed on.
+    #[tokio::test]
+    async fn a_report_does_not_come_in_after_the_end_of_its_ring() {
+        let ctx = ctx().await;
+        let reported = async |id: Uuid| -> i64 {
+            sqlx::query("SELECT COUNT(edge_txid) AS n FROM ring_members WHERE ring_offer_id = ?")
+                .bind(id.to_string())
+                .fetch_one(ctx.pool())
+                .await
+                .unwrap()
+                .get("n")
+        };
+        let mut before = Vec::new();
+        for turns in 0..12 {
+            let parties = [Party::new(), Party::new()];
+            let (id, ring) = opened(&ctx, &parties).await;
+            let what = Some(edge(&ring, turns + 1));
+            let report = parties[0].send(&ctx, Some(id), Action::RingEdgeOpened, what);
+            // It ends the ring after `turns` turns on the database.
+            let end = async {
+                for _ in 0..turns {
+                    assert_eq!(status(&ctx, id).await, OPEN);
+                }
+                sqlx::query("UPDATE ring_offers SET status = ? WHERE id = ?")
+                    .bind(PARTIAL)
+                    .bind(id.to_string())
+                    .execute(ctx.pool())
+                    .await
+                    .unwrap();
+                reported(id).await
+            };
+            let (told, by_the_end) = tokio::join!(report, end);
+            assert_eq!(reported(id).await, by_the_end, "after {turns} turns");
+            assert_eq!(told.is_ok(), by_the_end == 1, "after {turns} turns");
+            before.push(by_the_end);
+        }
+        assert!(before.contains(&0) && before.contains(&1), "{before:?}");
+    }
+
+    /// Another writer may keep the database for seconds, also between the last look at the clock
+    /// and the opening.
+    #[tokio::test]
+    async fn the_time_a_ring_waits_for_the_database_counts() {
+        let ctx = ctx().await;
+        for bonds in [false, true] {
+            let mut late = Vec::new();
+            let mut ends = Vec::new();
+            for left in 1..=30 {
+                let node = testing::MockNode::new();
+                let time = AtomicU64::new(0);
+                let clock = || time.load(Ordering::SeqCst);
+                let (half, opened) = if bonds {
+                    let (id, half) = paid_on(&ctx, &node, 3_600, 2).await;
+                    time.store(half - left, Ordering::SeqCst);
+                    let step = bonding_step(ctx.pool(), &*node, id, &clock);
+                    (half, beside_a_writer(&ctx, id, &time, step).await)
+                } else {
+                    let parties = [Party::new(), Party::new()];
+                    let (id, ring) = filled(&ctx, &parties).await;
+                    commit(&ctx, id, &parties[0], &ring).await.unwrap();
+                    let half = ring.created_at + ring.terms.open_window_secs / 2;
+                    time.store(half - left, Ordering::SeqCst);
+                    let step = commit_by(&ctx, id, &parties[1], &ring, &clock);
+                    (half, beside_a_writer(&ctx, id, &time, step).await)
+                };
+                late.extend(opened.filter(|at| *at >= half).map(|at| (left, at - half)));
+                ends.push(opened.is_some());
+            }
+            assert!(late.is_empty(), "opened late (left, by): {late:?}");
+            // The waits took the rest of the half when little was left, and only then.
+            assert!(!ends[0] && ends[29], "{ends:?}");
+        }
+    }
+
     #[tokio::test]
     async fn the_time_one_ring_takes_counts_for_the_next_one_in_the_pass() {
         let ctx = ctx().await;
         let node = testing::MockNode::new();
-        let (one, pay_by) = paid_on(&ctx, &node, 3_600, 2).await;
-        let (two, _) = paid_on(&ctx, &node, 3_600, 2).await;
+        let (one, pay_by) = paid_on(&ctx, &node, 48 * 3_600, 2).await;
+        let (two, _) = paid_on(&ctx, &node, 48 * 3_600, 2).await;
         // Both have the same time to pay, however long it took to make them.
-        sqlx::query("UPDATE ring_offers SET window_ends_at = ?")
-            .bind((pay_by + 1_800) as i64)
+        sqlx::query("UPDATE liquidity_bonds SET created_at = ?")
+            .bind((pay_by - 3_600) as i64)
             .execute(ctx.pool())
             .await
             .unwrap();
@@ -3567,8 +4507,11 @@ mod tests {
         assert_eq!(status(&ctx, id).await, PARTIAL);
 
         let deadline = end + BOND_CLAIM_WINDOW_SECS;
+        let from = [OPEN, COMMITTING];
         for to in [PARTIAL, SUCCESS] {
-            assert!(!close(ctx.pool(), id, to, deadline - 1).await.unwrap());
+            assert!(!close(ctx.pool(), id, &from, to, deadline - 1)
+                .await
+                .unwrap());
         }
         assert_eq!(status(&ctx, id).await, PARTIAL);
         liquidity_bond::forfeit_unclaimed(ctx.pool(), deadline)
@@ -3602,7 +4545,7 @@ mod tests {
             .await;
         assert_eq!(status(&ctx, id).await, OPEN);
         assert_eq!(refused(late), CantDoReason::NotAllowedByStatus);
-        assert!(!close(ctx.pool(), id, SUCCESS, end).await.unwrap());
+        assert!(!close(ctx.pool(), id, &[OPEN], SUCCESS, end).await.unwrap());
 
         // The ring closes once the node has settled, and a can claim the bond.
         bonds_pass(&ctx, end).await;
