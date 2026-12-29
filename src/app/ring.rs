@@ -2052,7 +2052,7 @@ mod tests {
     use secp256k1::{Secp256k1, SecretKey};
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::AssertSqlSafe;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Arc;
 
     /// A node runner: an identity key, a trade key, and a node key the identity is bound to.
@@ -3945,8 +3945,15 @@ mod tests {
         step: impl Future<Output = Result<(), MostroError>>,
     ) -> Option<u64> {
         let mut opened = None;
+        let ended = AtomicBool::new(false);
+        let step = async {
+            step.await.unwrap();
+            ended.store(true, Ordering::SeqCst);
+        };
+        // It ends its last turn: dropped while it waits for the pool's one connection, it could
+        // take that along, and the database is gone with it.
         let writer = async {
-            loop {
+            while !ended.load(Ordering::SeqCst) {
                 let mut held = ctx.pool().acquire().await.unwrap();
                 let row = offer_by_id(&mut *held, id).await.unwrap().unwrap();
                 let at = time.fetch_add(1, Ordering::SeqCst);
@@ -3955,12 +3962,8 @@ mod tests {
                 }
             }
         };
-        tokio::select! {
-            done = step => done.unwrap(),
-            () = writer => {}
-        }
-        let open = status(ctx, id).await == OPEN;
-        open.then(|| opened.unwrap_or_else(|| time.load(Ordering::SeqCst)))
+        tokio::join!(step, writer);
+        opened
     }
 
     /// Another writer may keep the database for seconds, also between the last look at the clock
