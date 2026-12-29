@@ -35,10 +35,12 @@ Before settings initialization, the daemon performs (see `src/main.rs`):
 - On first run after creating the file, the process exits so the user can edit `settings.toml`, then restart Mostro.
 - Overrides database URL: `~/.mostro/mostro.db`
 **Settings loading**:
-- Parses TOML into Settings struct
+- Parses TOML into Settings struct. A file that cannot be read is refused with the line, the column and the reason. What stands on that line is never printed, because it can hold the private key. The same goes for a broken line in `.env`: the log warns that the file was not loaded, without the line
 - Stores in global `config::MOSTRO_CONFIG` via `init_mostro_settings()`
 - Accessible via `Settings::get_*()` methods throughout application
-- Logs the node's pubkey (npub and hex) right after the keys load, before `Settings correctly loaded!`. Nothing is logged earlier on a normal start, so it is the first line of the log
+- Logs one warning for every section or key it does not know. Such a key (a typo, or a setting that is gone) has no effect, and the node still starts. The warning gives its line and column, not its name: a private key pasted to the wrong side of the `=` is a name too. Price providers are the exception, because `[price.providers.<id>]` takes any id: an unknown one that is enabled is named in its own warning and left out, and a disabled one is not mentioned. In `[liquidity]` and `[cashu]` an unknown key stops the start instead, also while the feature is off; the error gives its line and the names that exist there
+- Logs the node's pubkey (npub and hex) right after the keys load, before `Settings correctly loaded!`. Only warnings about the settings files come earlier, so on a normal start it is the first line of the log
+- Logs whether trade bonds (`[anti_abuse_bond]`) and liquidity bonds (`[liquidity]`) are on
 
 ### Database Connection (db::connect)
 
@@ -112,7 +114,7 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 - `hold_invoice_cltv_delta` (u32): Hold invoice CLTV delta in blocks (default: 144)
 - `hold_invoice_expiration_window` (u32): Seconds a taker has to pay the taker bond hold invoice (default: 300). Only used when `[anti_abuse_bond]` is enabled with `apply_to = "take"` or `"both"`; the maker bond has its own deadline (`maker_bond_payment_timeout_seconds` in `[anti_abuse_bond]`), and the trade's hold invoice has another (see `expiration_seconds`). It is the bond invoice's expiry, so it must be greater than 0; mostrod refuses to start with 0.
 - `payment_attempts` (u32): Max payment retry attempts (default: 3)
-- `payment_retries_interval` (u32): Retry interval in seconds (default: 60)
+- `payment_retries_interval` (u32): Retry interval in seconds, greater than 0 (default: 60)
 - `max_final_cltv_expiry_delta` (u32): Upper bound, in blocks, on the `min_final_cltv_expiry_delta` of a user-supplied payout invoice (buyer payout, bond payout, dev fee). It bounds how long that payee can hold the outgoing HTLC without settling — the node cannot cancel a locked-in HTLC. 144 (~1 day) is the top of the range real wallets ask for; raise it only if a legitimate wallet is rejected, and never set it to 0 (the check is `delta > bound`, and BOLT11 substitutes 18 when the field is absent, so 0 rejects every invoice) (default: 144)
 - `allow_node_change` (bool): Disaster-recovery override for the boot node-identity guard. By default mostrod refuses to start when the connected LND's identity pubkey differs from the one it last ran with and escrow is still open on the old node; `true` downgrades that to a warning and knowingly leaves those trades unresolved (default: false; see `docs/MAINTENANCE_MODE_LN_MIGRATION.md` §3.6/§5.1)
 - `escrow_deadline_margin_blocks` (u32): Safety margin in blocks before the hold invoice's CLTV horizon; at `hold_invoice_cltv_delta - escrow_deadline_margin_blocks` blocks after the escrow was paid, mostrod cancels the trade (Active) or opens a dispute (FiatSent) before LND auto-refunds the escrow. Must exceed the LND node's `invoices.holdexpirydelta` (LND default: 12). In Lightning mode mostrod refuses to start unless it is at least 18, LND's default `holdexpirydelta` plus 6 blocks of headroom (below it LND can refund the escrow before mostrod acts), and below `hold_invoice_cltv_delta` (at or above it the trade is acted on within a few blocks of the escrow being paid). The minimum assumes LND's default `holdexpirydelta`: a node that raised it needs the margin at least 6 blocks above that value, which mostrod does not check yet (#1058) (default: 24)
@@ -123,7 +125,7 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 **Mostro** (`src/config/types.rs:76-108`):
 
 *Fee Configuration:*
-- `fee` (f64): Mostro trading fee percentage (default: 0)
+- `fee` (f64): Mostro trading fee, a fraction of the amount: 0.006 = 0.6%, half of it from each side. Between 0 and 0.1 (`MAX_FEE_FRACTION`), or mostrod refuses to start (default: 0)
 - `max_routing_fee` (f64): Percentage part of the routing fee cap for outgoing payments; 0.002 = 0.2%. Between 0 and 0.05 (`MAX_ROUTING_FEE_FRACTION`), or mostrod refuses to start (default: 0.002)
 - `min_routing_fee_sats` (i64, optional): Floor of the routing fee cap, in sats; the cap is `max(min_routing_fee_sats, amount × max_routing_fee)`, with the percentage part truncated to whole sats before it is sent to LND (12,345 sats at 0.002 gives 24, not 24.69). Must not be negative, 0 turns it off, and at most 1000 (`MAX_MIN_ROUTING_FEE_SATS`). A `settings.toml` written before this key existed may omit it and gets the default (default: 20)
 - `routing_fee_retry_multiplier` (f64, optional): A buyer payout sent after `n` consecutive no-route failures (`orders.payout_no_route_streak`) multiplies both parts of the cap by this factor to the power `n`, bounded by `max_routing_fee_on_retry`. Between 1 and 3 (`MAX_ROUTING_FEE_RETRY_MULTIPLIER`); 1 turns escalation off (default: 1.5)
@@ -140,9 +142,9 @@ Configuration is loaded from `~/.mostro/settings.toml` (template: `settings.tpl.
 - `expiration_seconds` (u32): Seconds a taken order may stay in `waiting-payment` or `waiting-buyer-invoice` before it is canceled or put back to pending (default: 900). Each of the two steps gets its own window.
 
 *Publishing Intervals:*
-- `publish_relays_interval` (u32): Relay list event interval in seconds (default: 60)
-- `user_rates_sent_interval_seconds` (u32): User rate events interval in seconds (default: 3600)
-- `publish_mostro_info_interval` (u32): Mostro info publish interval in seconds (default: 300)
+- `publish_relays_interval` (u32): Relay list event interval in seconds, greater than 0 (default: 60)
+- `user_rates_sent_interval_seconds` (u32): User rate events interval in seconds, greater than 0 (default: 3600)
+- `publish_mostro_info_interval` (u32): Mostro info publish interval in seconds, greater than 0 (default: 300)
 
 *Network/API:*
 - `pow` (u8): Proof-of-work difficulty (leading-zero bits, NIP-13) required of every incoming event, checked on the outer event before anything else (default: 0, i.e. no requirement)

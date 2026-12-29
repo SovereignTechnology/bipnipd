@@ -5,6 +5,10 @@ pub const MIN_DEV_FEE_PERCENTAGE: f64 = 0.10;
 /// Maximum development fee percentage (100% of Mostro fee)
 pub const MAX_DEV_FEE_PERCENTAGE: f64 = 1.0;
 
+/// Highest `fee`: 10% of the amount. It rejects a percentage written where the
+/// fraction belongs, such as 0.6 for 0.6%, which takes 30% from each side.
+pub const MAX_FEE_FRACTION: f64 = 0.1;
+
 /// Routing fee cap bounds (#1163), checked at startup. They reject the
 /// obvious typos (a percentage written as 0.5 for 0.005, a multiplier of 15
 /// for 1.5, a floor with an extra zero or two) and leave room for any
