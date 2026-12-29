@@ -98,23 +98,23 @@ fn reason_without_value(message: &str) -> String {
     if SHOWN_WHOLE.iter().any(|start| message.starts_with(start)) {
         return message.to_string();
     }
-    if let Some(unknown) = message.strip_prefix("unknown field `") {
-        return match unknown.rsplit_once("`, expected ") {
-            Some((name, expected)) => {
-                format!("unknown field `{}`, expected {expected}", shown_name(name))
-            }
-            None => "unknown field".to_string(),
-        };
-    }
+    // The name of an unknown key is not shown either: a value can stand where its
+    // key belongs.
+    let what = if message.starts_with("unknown field ") {
+        "unknown field"
+    } else {
+        "wrong type or value"
+    };
     match message.rsplit_once(" expected ") {
-        Some((_, expected)) => format!("wrong type or value, expected {expected}"),
-        None => "wrong type or value".to_string(),
+        Some((_, expected)) => format!("{what}, expected {expected}"),
+        None => what.to_string(),
     }
 }
 
-/// The path of a key as it may be printed. A value pasted to the wrong side of
-/// the `=` is a key, so a name that no setting has is not shown: names are made
-/// of short words, and a private key or a token is one long one.
+/// The path of an unknown key as the warning may print it, which has no line to
+/// point at. A value pasted to the wrong side of the `=` is a key too, so a name
+/// that no setting can have is not shown: names are made of short words, and a
+/// private key or an API token is one long one.
 fn shown_name(path: &str) -> String {
     let is_word = |word: &str| {
         word.len() <= 20 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -2097,7 +2097,8 @@ mod init_configuration_file_tests {
     #[tokio::test]
     async fn a_line_that_cannot_be_read_is_named_and_never_shown() {
         use crate::app::context::test_utils::logged_on_this_thread;
-        const SECRET: &str = "thisvaluemuststayunseen";
+        // Made of short words, as the name of a setting is.
+        const SECRET: &str = "this_value_must_stay_unseen";
         let dir = temp_config_dir("unseen-line");
         let config_path = Some(dir.to_string_lossy().into_owned());
         for (key, line, secret) in [
@@ -2218,7 +2219,7 @@ mod init_configuration_file_tests {
             (
                 "[health]",
                 "[cashu]\nmint_url = 'https://mint.example.com'\n[health]",
-                "unknown field `mint_url`, expected ",
+                "unknown field, expected ",
             ),
             (
                 "pow",

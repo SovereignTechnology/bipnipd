@@ -2446,7 +2446,8 @@ mod tests {
 
     #[test]
     fn a_line_that_cannot_be_read_is_named_and_never_shown() {
-        const SECRET: &str = "thisvaluemuststayunseen";
+        // Made of short words, as the name of a setting is.
+        const SECRET: &str = "this_value_must_stay_unseen";
         for text in [
             // The whole file is read here, so the broken line can be one of another section.
             format!("[nostr]\nnsec_privkey = '{SECRET}\n"),

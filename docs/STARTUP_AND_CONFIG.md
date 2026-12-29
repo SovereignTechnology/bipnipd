@@ -38,7 +38,7 @@ Before settings initialization, the daemon performs (see `src/main.rs`):
 - Parses TOML into Settings struct. A file that cannot be read is refused with the line, the column and the reason. What stands on that line is never printed, because it can hold the private key. The same goes for a broken line in `.env`: the log warns that the file was not loaded, without the line
 - Stores in global `config::MOSTRO_CONFIG` via `init_mostro_settings()`
 - Accessible via `Settings::get_*()` methods throughout application
-- Logs one warning for every section or key it does not know. Such a key (a typo, or a setting that is gone) has no effect, and the node still starts. In `[liquidity]` and `[cashu]` an unknown key stops the start instead, also while the feature is off. Either way only the name is printed, and not even that when it cannot be a setting's: a private key pasted to the wrong side of the `=` is a name too
+- Logs one warning for every section or key it does not know. Such a key (a typo, or a setting that is gone) has no effect, and the node still starts. The warning names it, unless the name cannot be a setting's: a private key pasted to the wrong side of the `=` is a name too. In `[liquidity]` and `[cashu]` an unknown key stops the start instead, also while the feature is off; the error gives its line and the names that exist there
 - Logs the node's pubkey (npub and hex) right after the keys load, before `Settings correctly loaded!`. Only warnings about the settings files come earlier, so on a normal start it is the first line of the log
 - Logs whether trade bonds (`[anti_abuse_bond]`) and liquidity bonds (`[liquidity]`) are on
 
