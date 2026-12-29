@@ -18,10 +18,13 @@ use mostro_core::error::ServiceError;
 use mostro_core::reputation::ATTESTATION_LIFETIME_SECS;
 use nostr_sdk::prelude::ToBech32;
 use serde::de::DeserializeOwned;
+use serde_ignored::Path as KeyPath;
 use std::fs;
 use std::io::IsTerminal;
 use std::ops::Range;
 use std::path::PathBuf;
+use toml::de::{DeString, DeTable, DeValue};
+use toml::Spanned;
 use zeroize::Zeroizing;
 
 const DB_FILENAME: &str = "mostro.db";
@@ -58,28 +61,62 @@ fn load_env_file(settings_dir: &std::path::Path) {
 /// key, and the message ends up on the terminal and in the journal. That rules
 /// out toml's own `Display` and `Debug`, which repeat the text.
 ///
-/// `ignored` gets the path of every key that `T` has no field for, as it may be
-/// shown ([`shown_name`]); a section it does not know comes as one key.
+/// `ignored` gets the place of every key that `T` has no field for; a section it
+/// does not know comes as one key. Sections in `read_elsewhere` are left out. The
+/// key's name is not told: a value pasted to the wrong side of the `=` is a name
+/// too.
 pub(crate) fn parse_settings_text<T: DeserializeOwned>(
     text: &str,
+    read_elsewhere: &[&str],
     mut ignored: impl FnMut(&str),
 ) -> Result<T, String> {
-    let refusal = |span: Option<Range<usize>>, reason: String| {
+    let place = |span: Option<Range<usize>>| {
         let Some(before) = span.and_then(|span| text.get(..span.start)) else {
-            return format!("settings.toml: {reason}");
+            return "settings.toml".to_string();
         };
         let line = before.matches('\n').count() + 1;
         let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
-        format!("settings.toml line {line}, column {column}: {reason}")
+        format!("settings.toml line {line}, column {column}")
     };
     // toml words a syntax error without the text it is about.
-    let parsed =
-        toml::Deserializer::parse(text).map_err(|e| refusal(e.span(), e.message().to_string()))?;
+    let document =
+        DeTable::parse(text).map_err(|e| format!("{}: {}", place(e.span()), e.message()))?;
+    let parsed = toml::Deserializer::from(document.clone());
     serde_ignored::deserialize(parsed, |path| {
-        // An optional section stands in the path as a key named `?`.
-        ignored(&shown_name(&path.to_string().replace(".?", "")))
+        let known = |key: &str| read_elsewhere.contains(&key);
+        if !matches!(&path, KeyPath::Map { parent: KeyPath::Root, key } if known(key)) {
+            ignored(&place(
+                key_at(document.get_ref(), &path).map(|(key, _)| key.span()),
+            ));
+        }
     })
-    .map_err(|e| refusal(e.span(), reason_without_value(e.message())))
+    .map_err(|e| format!("{}: {}", place(e.span()), reason_without_value(e.message())))
+}
+
+/// The key that `path` leads to, as it stands in the file, and its value.
+fn key_at<'a, 'i>(
+    document: &'a DeTable<'i>,
+    path: &KeyPath<'_>,
+) -> Option<(&'a Spanned<DeString<'i>>, &'a DeValue<'i>)> {
+    match path {
+        KeyPath::Root => None,
+        KeyPath::Map { parent, key } => {
+            let table = match parent {
+                KeyPath::Root => document,
+                _ => key_at(document, parent)?.1.as_table()?,
+            };
+            let (name, value) = table.iter().find(|(name, _)| name.get_ref() == key)?;
+            Some((name, value.get_ref()))
+        }
+        KeyPath::Seq { parent, index } => {
+            let (name, value) = key_at(document, parent)?;
+            Some((name, value.as_array()?.get(*index)?.get_ref()))
+        }
+        // A step that the file does not have: an optional section, or a type around a value.
+        KeyPath::Some { parent }
+        | KeyPath::NewtypeStruct { parent }
+        | KeyPath::NewtypeVariant { parent } => key_at(document, parent),
+    }
 }
 
 /// Why a value was refused, without the value: serde quotes it (``invalid type:
@@ -109,21 +146,6 @@ fn reason_without_value(message: &str) -> String {
         Some((_, expected)) => format!("{what}, expected {expected}"),
         None => what.to_string(),
     }
-}
-
-/// The path of an unknown key as the warning may print it, which has no line to
-/// point at. A value pasted to the wrong side of the `=` is a key too, so a name
-/// that no setting can have is not shown: names are made of short words, and a
-/// private key or an API token is one long one.
-fn shown_name(path: &str) -> String {
-    let is_word = |word: &str| {
-        word.len() <= 20 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
-    };
-    let shown = |key: &str| key.split('_').all(is_word);
-    let keys = path.split('.');
-    keys.map(|key| if shown(key) { key } else { "(not shown)" })
-        .collect::<Vec<_>>()
-        .join(".")
 }
 
 /// Log the node's pubkey, then that the settings loaded, then which bonds are
@@ -758,15 +780,12 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
             .map_err(|e| MostroInternalErr(ServiceError::IOError(e.to_string())))?,
     );
 
-    // Parse TOML content
-    let mut settings: Settings = parse_settings_text(&contents, |key| {
-        // `[liquidity]` is not one of Mostro's sections; it is read below.
-        if key != "liquidity" {
-            tracing::warn!(
-                "settings.toml: `{key}` is not a setting of this version and has no effect. \
-                 Check how it is spelled, or remove it."
-            );
-        }
+    // Parse TOML content. `[liquidity]` is not one of Mostro's sections; it is read below.
+    let mut settings: Settings = parse_settings_text(&contents, &["liquidity"], |place| {
+        tracing::warn!(
+            "{place}: this is not a setting of this version and has no effect. \
+             Check how it is spelled, or remove it."
+        );
     })
     .map_err(|reason| MostroInternalErr(ServiceError::IOError(reason)))?;
 
@@ -2153,9 +2172,10 @@ mod init_configuration_file_tests {
     }
 
     #[tokio::test]
-    async fn an_unknown_section_or_key_is_reported_once_and_by_name_only() {
+    async fn an_unknown_section_or_key_is_reported_once_and_by_its_place_only() {
         use crate::app::context::test_utils::logged_on_this_thread;
-        const SECRET: &str = "thisvaluemuststayunseen";
+        // Made of short words, as the name of a setting is.
+        const SECRET: &str = "this_value_must_stay_unseen";
         let dir = temp_config_dir("unknown-keys");
         let config_path = Some(dir.to_string_lossy().into_owned());
         // The dev fee ends the load, after the file has been read.
@@ -2182,31 +2202,79 @@ mod init_configuration_file_tests {
             (
                 misspelt,
                 vec![
-                    "nostr.nsec_privkye",
+                    ("nsec_privkye = ", 1),
                     // The value stands where its key belongs.
-                    "nostr.(not shown)",
-                    "anti_abuse_bonds",
+                    (SECRET, 1),
+                    ("[anti_abuse_bonds]", 2),
                     // Retired: an old file that still has it goes on loading.
-                    "anti_abuse_bond.slash_on_lost_dispute",
-                    "price.providers.yadio.tokn",
+                    ("slash_on_lost_dispute = ", 1),
+                    ("tokn = ", 1),
                 ],
             ),
         ] {
-            std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
+            std::fs::write(dir.join("settings.toml"), &settings).expect("write settings.toml");
             let (loaded, logs) =
                 logged_on_this_thread(async { init_configuration_file(config_path.clone()) }).await;
             let refusal = loaded.expect_err("the dev fee must stop the load");
             assert!(refusal.starts_with("dev_fee_percentage (99)"), "{refusal}");
-            for key in &unknown {
-                assert_eq!(
-                    logs.matches(&format!("`{key}`")).count(),
-                    1,
-                    "{key}: {logs}"
-                );
+            for (start, column) in &unknown {
+                let line = settings.lines().position(|l| l.starts_with(start));
+                let line = line.expect("the file has the line") + 1;
+                let place = format!("settings.toml line {line}, column {column}: this is not");
+                assert_eq!(logs.matches(&place).count(), 1, "{start}: {logs}");
             }
             assert_eq!(logs.matches("WARN").count(), unknown.len(), "{logs}");
-            assert!(!logs.contains(SECRET), "{logs}");
+            // Neither what stands there nor a name.
+            for hidden in [SECRET, "nsec_privkye", "anti_abuse_bonds", "tokn"] {
+                assert!(!logs.contains(hidden), "{hidden}: {logs}");
+            }
         }
+    }
+
+    #[test]
+    fn the_place_of_an_unknown_key_is_found_wherever_it_stands() {
+        #[derive(serde::Deserialize)]
+        struct File {
+            #[serde(rename = "one.part")]
+            one: Option<Part>,
+            many: Vec<Part>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Part {
+            #[serde(default)]
+            size: u8,
+        }
+        let text = "\
+            'one.part' = { size = 1, 'x.y' = 2 }\n\
+            many = [\n\
+            \x20 { size = 3 },\n\
+            \x20 { size = 4, \"\\u0066ar\" = 5 },\n\
+            ]\n\
+            here.and.there = 6\n\
+            [other]\n\
+            size = 7\n\
+            [elsewhere]\n\
+            size = 8\n";
+        let mut places = vec![];
+        let file: File = parse_settings_text(text, &["elsewhere"], |place| {
+            places.push(place.to_string());
+        })
+        .expect("the text is read");
+        assert_eq!(file.one.map(|part| part.size), Some(1));
+        assert_eq!(
+            file.many.iter().map(|part| part.size).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        places.sort();
+        assert_eq!(
+            places,
+            [
+                "settings.toml line 1, column 26",
+                "settings.toml line 4, column 15",
+                "settings.toml line 6, column 1",
+                "settings.toml line 7, column 2",
+            ]
+        );
     }
 
     #[test]
