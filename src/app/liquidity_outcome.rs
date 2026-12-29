@@ -165,6 +165,7 @@ pub async fn publish_pending(ctx: &AppContext) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::SqlitePool;
 
     async fn pool() -> SqlitePool {
         crate::app::liquidity_bond::testing::pool().await
