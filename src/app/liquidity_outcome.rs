@@ -14,7 +14,7 @@ use mostro_core::node_binding::Network;
 use mostro_core::outcome::{Deal, Outcome, OutcomeResult};
 use nostr_sdk::prelude::{FinalizeEvent, Timestamp};
 use secp256k1::PublicKey;
-use sqlx::{Row, SqliteExecutor, SqlitePool};
+use sqlx::{Row, SqliteExecutor};
 
 use crate::app::context::AppContext;
 use mostro_core::prelude::*;
