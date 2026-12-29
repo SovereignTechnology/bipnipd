@@ -580,9 +580,7 @@ fn validate_reputation_export(
         return fail("issuer_key_env must name an environment variable");
     }
     if name.trim() != name {
-        return fail(&format!(
-            "issuer_key_env `{name}` has leading or trailing spaces"
-        ));
+        return fail("issuer_key_env has leading or trailing spaces");
     }
     Ok(())
 }
@@ -631,9 +629,14 @@ fn validate_reputation_import(
         if issuer.keys.is_empty() {
             return fail(format!("issuer `{name}` has no keys"));
         }
-        for key in &issuer.keys {
+        for (place, key) in issuer.keys.iter().enumerate() {
+            // Not repeated: it may be a private key, put here by mistake.
             let Ok(parsed) = nostr_sdk::prelude::PublicKey::parse(key.trim()) else {
-                return fail(format!("issuer `{name}` has an invalid key `{key}`"));
+                return fail(format!(
+                    "issuer `{name}` has an invalid key (number {} of {})",
+                    place + 1,
+                    issuer.keys.len()
+                ));
             };
             if let Some(other) = owners.insert(parsed, name) {
                 return fail(format!(
@@ -648,15 +651,16 @@ fn validate_reputation_import(
 /// `serbero_pubkey`, when set, must be an npub or a hex public key. Checked at
 /// load so a typo stops the daemon instead of silently running without the
 /// assistant it was configured with. A blank value means none, like a blank
-/// `MOSTRO_NSEC_PRIVKEY`.
+/// `MOSTRO_NSEC_PRIVKEY`. The error does not repeat the value: it may be a
+/// private key, put here by mistake.
 fn validate_serbero_pubkey(serbero_pubkey: Option<&str>) -> Result<(), MostroError> {
     let Some(key) = serbero_pubkey.filter(|key| !key.trim().is_empty()) else {
         return Ok(());
     };
     nostr_sdk::prelude::PublicKey::parse(key.trim()).map_err(|_| {
-        MostroInternalErr(ServiceError::IOError(format!(
-            "serbero_pubkey ({key}) is not a valid npub or hex public key"
-        )))
+        MostroInternalErr(ServiceError::IOError(
+            "serbero_pubkey is not a valid npub or hex public key".to_string(),
+        ))
     })?;
     Ok(())
 }
@@ -1143,6 +1147,35 @@ mod reputation_import_validation_tests {
             ..Default::default()
         };
         assert!(reason(validate_reputation_export(&padded)).contains("issuer_key_env"));
+    }
+
+    /// The errors end up in the terminal and in the journal. A private key that is put where a
+    /// public key or the name of a variable belongs must not.
+    #[test]
+    fn a_private_key_in_the_wrong_setting_is_not_repeated() {
+        use crate::config::types::ReputationExportSettings;
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        let good = Keys::generate().public_key().to_hex();
+        let export = ReputationExportSettings {
+            issuer_key_env: format!("{nsec} "),
+            ..Default::default()
+        };
+        for (setting, result) in [
+            ("serbero_pubkey", validate_serbero_pubkey(Some(&nsec))),
+            (
+                "invalid key (number 2 of 2)",
+                validate_reputation_import(&import(vec![("a", vec![good, nsec.clone()])])),
+            ),
+            ("issuer_key_env", validate_reputation_export(&export)),
+            (
+                "issuer_key_env",
+                crate::config::secret::load_reputation_issuer_keys(&nsec).map(|_| ()),
+            ),
+        ] {
+            let said = reason(result);
+            assert!(said.contains(setting), "it names the place: {setting}");
+            assert!(!said.contains(&nsec), "{setting}: the key is repeated");
+        }
     }
 
     /// Core signs at most `ATTESTATION_LIFETIME_SECS` (7 days); a longer

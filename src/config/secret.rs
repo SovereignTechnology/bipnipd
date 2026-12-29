@@ -42,7 +42,10 @@ pub fn load_reputation_issuer_keys(name: &str) -> Result<Keys, MostroError> {
         ))))
     };
     let Ok(mut raw) = std::env::var(name) else {
-        return fail(format!("export is enabled but {name} is not set"));
+        // The name is not repeated: it may be the key itself, put in the wrong place.
+        return fail(
+            "export is enabled but the variable that issuer_key_env names is not set".to_string(),
+        );
     };
     let blank = raw.trim().is_empty();
     let parsed = Keys::parse(raw.trim());
