@@ -103,7 +103,8 @@ relays = ['ws://localhost:7000']
 # picture = "https://mostro.network/mostro-avatar.png"
 # Operator website URL
 # website = "https://mostro.network"
-# Mostro Fee
+# Mostro Fee, a fraction of the order amount: 0.006 = 0.6%, half of it from
+# each side. Between 0 and 0.1 (10%).
 fee = 0
 # Routing fee cap for outgoing payments: buyer payouts, bond payouts and
 # the dev fee. The cap handed to LND is the larger of a floor in sats and
@@ -408,6 +409,7 @@ lnd_resynced_clear_after = 300
 # payout_max_retries = 5
 # # Days the winner has to claim their share by submitting a bolt11; after
 # # this the bond closes as `forfeited` and the node retains everything.
+# # Must be > 0.
 # payout_claim_window_days = 15
 # # Seconds a maker has to pay the maker bond (apply_to = "make" | "both").
 # # Past it the unpublished order expires and the maker is told. Must be > 0.
@@ -422,6 +424,9 @@ lnd_resynced_clear_after = 300
 # # bond_cltv_delta = 432
 
 # Payment-account history / anti-triangulation (docs/PAYER_HISTORY_ANTI_TRIANGULATION.md).
+# NOT FINISHED: mostrod refuses to start with `enabled = true`, because nothing
+# checks the declaration at `fiat-sent` yet and nothing deletes old ones. What
+# follows is how it will work.
 # Opt-in, disabled by default. Mostro never sees the buyer's payer details:
 # it stores an HMAC, keyed by this node's secret (`nsec_privkey`), of the hash
 # the buyer commits to, against the buyer's identity key. Keep the secret out

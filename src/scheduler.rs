@@ -679,7 +679,7 @@ async fn resolve_unmarked_release_claims(ctx: &AppContext) {
 
 /// Floor of the payout-reconcile grace window, in seconds.
 ///
-/// `LightningSettings::default()` has `payment_retries_interval = 0`, and a
+/// `payment_retries_interval` can be as short as 1 second, and a
 /// 1s grace would be narrower than the claim→register window it guards,
 /// re-opening the reconcile-vs-dispatch race the grace exists to close.
 /// `release::PAYOUT_QUEUE_HEARTBEAT` is derived from this so a claim queued

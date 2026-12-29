@@ -933,7 +933,7 @@ impl Default for LightningSettings {
             hold_invoice_cltv_delta: 0,
             hold_invoice_expiration_window: 0,
             payment_attempts: 0,
-            payment_retries_interval: 0,
+            payment_retries_interval: 60,
             max_final_cltv_expiry_delta: default_max_final_cltv_expiry_delta(),
             escrow_deadline_margin_blocks: default_escrow_deadline_margin_blocks(),
             max_inflight_payouts: default_max_inflight_payouts(),
@@ -995,7 +995,9 @@ impl Default for RpcSettings {
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct MostroSettings {
-    /// Fee percentage for the Mostro
+    /// Mostro's fee, a fraction of the amount (0.006 = 0.6%), half of it from
+    /// each side. Startup refuses a value outside 0 to
+    /// [`MAX_FEE_FRACTION`](crate::config::constants::MAX_FEE_FRACTION).
     pub fee: f64,
     /// Percentage part of the routing fee cap for outgoing payments
     /// (0.002 = 0.2%). It sets the cap on large payments; on small ones

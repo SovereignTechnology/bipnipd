@@ -5,10 +5,11 @@
 use crate::cashu::mint_policy::normalize_mint_url;
 use crate::config::constants::{
     BOND_TRADE_MARGIN_BLOCKS, ENV_FILENAME, LND_DEFAULT_HOLD_EXPIRY_DELTA, MAX_BOND_CLTV_DELTA,
-    MAX_DEV_FEE_PERCENTAGE, MAX_MIN_ROUTING_FEE_SATS, MAX_REPUTATION_LIFETIME_SECONDS,
-    MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER, MIN_DEV_FEE_PERCENTAGE,
-    MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
+    MAX_DEV_FEE_PERCENTAGE, MAX_FEE_FRACTION, MAX_MIN_ROUTING_FEE_SATS,
+    MAX_REPUTATION_LIFETIME_SECONDS, MAX_ROUTING_FEE_FRACTION, MAX_ROUTING_FEE_RETRY_MULTIPLIER,
+    MIN_DEV_FEE_PERCENTAGE, MIN_ESCROW_DEADLINE_HEADROOM_BLOCKS, MIN_ESCROW_DEADLINE_MARGIN_BLOCKS,
 };
+use crate::config::payer_history::PayerHistorySettings;
 use crate::config::secret::read_nsec_env_var;
 use crate::config::wizard;
 use crate::config::{get_mostro_keys, init_mostro_settings, Settings};
@@ -16,9 +17,14 @@ use mostro_core::error::MostroError::{self, *};
 use mostro_core::error::ServiceError;
 use mostro_core::reputation::ATTESTATION_LIFETIME_SECS;
 use nostr_sdk::prelude::ToBech32;
+use serde::de::DeserializeOwned;
+use serde_ignored::Path as KeyPath;
 use std::fs;
 use std::io::IsTerminal;
+use std::ops::Range;
 use std::path::PathBuf;
+use toml::de::{DeString, DeTable, DeValue};
+use toml::Spanned;
 use zeroize::Zeroizing;
 
 const DB_FILENAME: &str = "mostro.db";
@@ -30,26 +36,124 @@ const DB_FILENAME: &str = "mostro.db";
 /// Loading errors (malformed file, permission denied, ...) are logged as
 /// warnings instead of being silently swallowed, so misconfigured deployments
 /// surface the real root cause at startup rather than failing later with an
-/// unrelated empty-key error.
+/// unrelated empty-key error. A malformed line is not repeated in the log: it
+/// can hold the private key.
 fn load_env_file(settings_dir: &std::path::Path) {
     let env_file = settings_dir.join(ENV_FILENAME);
     if !env_file.exists() {
         return;
     }
     if let Err(e) = dotenvy::from_path(&env_file) {
+        let reason = match e {
+            dotenvy::Error::Io(e) => e.to_string(),
+            _ => "a line is not NAME=value, or a quote is not closed".to_string(),
+        };
         tracing::warn!(
             "Failed to load environment file {}: {}. Falling back to settings.toml.",
             env_file.display(),
-            e
+            reason
         );
     }
 }
 
-/// Log the node's pubkey, then that the settings loaded, then a book window
-/// shorter than the default expiration ([`bond_book_window_warning`]).
-/// Nothing is logged before the settings on a normal start, so the node's
-/// identity is the first line: an operator can match the logs to the pubkey
-/// clients connect to. Called once the global settings are initialised.
+/// Reads `T` out of the text of `settings.toml`. A refusal says where the file
+/// is wrong and why, never what stands there: the file holds the node's private
+/// key, and the message ends up on the terminal and in the journal. That rules
+/// out toml's own `Display` and `Debug`, which repeat the text.
+///
+/// `ignored` gets the place of every key that `T` has no field for; a section it
+/// does not know comes as one key. Sections in `read_elsewhere` are left out. The
+/// key's name is not told: a value pasted to the wrong side of the `=` is a name
+/// too.
+pub(crate) fn parse_settings_text<T: DeserializeOwned>(
+    text: &str,
+    read_elsewhere: &[&str],
+    mut ignored: impl FnMut(&str),
+) -> Result<T, String> {
+    let place = |span: Option<Range<usize>>| {
+        let Some(before) = span.and_then(|span| text.get(..span.start)) else {
+            return "settings.toml".to_string();
+        };
+        let line = before.matches('\n').count() + 1;
+        let column = before.chars().rev().take_while(|c| *c != '\n').count() + 1;
+        format!("settings.toml line {line}, column {column}")
+    };
+    // toml words a syntax error without the text it is about.
+    let document =
+        DeTable::parse(text).map_err(|e| format!("{}: {}", place(e.span()), e.message()))?;
+    let parsed = toml::Deserializer::from(document.clone());
+    serde_ignored::deserialize(parsed, |path| {
+        let known = |key: &str| read_elsewhere.contains(&key);
+        if !matches!(&path, KeyPath::Map { parent: KeyPath::Root, key } if known(key)) {
+            ignored(&place(
+                key_at(document.get_ref(), &path).map(|(key, _)| key.span()),
+            ));
+        }
+    })
+    .map_err(|e| format!("{}: {}", place(e.span()), reason_without_value(e.message())))
+}
+
+/// The key that `path` leads to, as it stands in the file, and its value.
+fn key_at<'a, 'i>(
+    document: &'a DeTable<'i>,
+    path: &KeyPath<'_>,
+) -> Option<(&'a Spanned<DeString<'i>>, &'a DeValue<'i>)> {
+    match path {
+        KeyPath::Root => None,
+        KeyPath::Map { parent, key } => {
+            let table = match parent {
+                KeyPath::Root => document,
+                _ => key_at(document, parent)?.1.as_table()?,
+            };
+            let (name, value) = table.iter().find(|(name, _)| name.get_ref() == key)?;
+            Some((name, value.get_ref()))
+        }
+        KeyPath::Seq { parent, index } => {
+            let (name, value) = key_at(document, parent)?;
+            Some((name, value.as_array()?.get(*index)?.get_ref()))
+        }
+        // A step that the file does not have: an optional section, or a type around a value.
+        KeyPath::Some { parent }
+        | KeyPath::NewtypeStruct { parent }
+        | KeyPath::NewtypeVariant { parent } => key_at(document, parent),
+    }
+}
+
+/// Why a value was refused, without the value: serde quotes it (``invalid type:
+/// integer `5`, expected a string``), and it can be a key or a token. What was
+/// expected comes last and is kept. A message is passed on whole only when it is
+/// known to hold no secret: the name of a setting that is missing, or a refusal
+/// worded in `config::types`.
+fn reason_without_value(message: &str) -> String {
+    const SHOWN_WHOLE: [&str; 5] = [
+        "missing field ",
+        "slash_node_share_pct must ",
+        "maker_bond_payment_timeout_seconds must ",
+        "hold_invoice_expiration_window must ",
+        "transport = ",
+    ];
+    if SHOWN_WHOLE.iter().any(|start| message.starts_with(start)) {
+        return message.to_string();
+    }
+    // The name of an unknown key is not shown either: a value can stand where its
+    // key belongs.
+    let what = if message.starts_with("unknown field ") {
+        "unknown field"
+    } else {
+        "wrong type or value"
+    };
+    match message.rsplit_once(" expected ") {
+        Some((_, expected)) => format!("{what}, expected {expected}"),
+        None => what.to_string(),
+    }
+}
+
+/// Log the node's pubkey, then that the settings loaded, then which bonds are
+/// on, then a book window shorter than the default expiration
+/// ([`bond_book_window_warning`]). Only warnings about the settings files come
+/// before that, so on a normal start the node's identity is the first line: an
+/// operator can match the logs to the pubkey clients connect to. Called once
+/// the global settings are initialised.
 fn log_settings_loaded() {
     if let Some(keys) = get_mostro_keys() {
         let pubkey = keys.public_key();
@@ -59,6 +163,12 @@ fn log_settings_loaded() {
         }
     }
     tracing::info!("Settings correctly loaded!");
+    let on_or_off = |on: bool| if on { "on" } else { "off" };
+    tracing::info!(
+        "Trade bonds: {}, liquidity bonds: {}",
+        on_or_off(Settings::is_bond_enabled()),
+        on_or_off(crate::app::liquidity_bond::settings().bonds)
+    );
     if let Some(warning) = bond_book_window_warning(
         Settings::get_bond(),
         Settings::get_ln(),
@@ -148,8 +258,9 @@ fn validate_routing_fee_settings(
 fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
     let dev_fee = settings.mostro.dev_fee_percentage;
 
-    // Validate dev_fee_percentage range
-    if dev_fee < MIN_DEV_FEE_PERCENTAGE {
+    // Validate dev_fee_percentage range. NaN compares as neither below nor
+    // above, so it is asked for by name.
+    if dev_fee.is_nan() || dev_fee < MIN_DEV_FEE_PERCENTAGE {
         return Err(MostroInternalErr(ServiceError::IOError(format!(
             "dev_fee_percentage ({}) is below minimum ({})",
             dev_fee, MIN_DEV_FEE_PERCENTAGE
@@ -162,6 +273,15 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
             dev_fee, MAX_DEV_FEE_PERCENTAGE
         ))));
     }
+
+    let fee = settings.mostro.fee;
+    if !(0.0..=MAX_FEE_FRACTION).contains(&fee) {
+        return Err(MostroInternalErr(ServiceError::IOError(format!(
+            "fee ({fee}) must be between 0 and {MAX_FEE_FRACTION} (a fraction: 0.006 = 0.6%)"
+        ))));
+    }
+
+    validate_nonzero_settings(settings)?;
 
     validate_routing_fee_settings(&settings.mostro)?;
 
@@ -195,7 +315,56 @@ fn validate_mostro_settings(settings: &Settings) -> Result<(), MostroError> {
 
     validate_health_settings(&settings.health)?;
 
+    // The feature is not finished: `fiat-sent` does not ask for a declaration,
+    // and no job deletes the declarations of trades that are over. Drop this
+    // refusal with the change that brings both in.
+    if PayerHistorySettings::enabled(settings.payer_history.as_ref()) {
+        return Err(MostroInternalErr(ServiceError::IOError(
+            "payer_history.enabled must be false: the feature is not finished. A missing \
+             declaration would not stop a trade, and declarations would never be deleted"
+                .to_string(),
+        )));
+    }
+
     Ok(())
+}
+
+/// Settings where 0 does not mean "off". A job with an interval of 0 loops
+/// without a pause, against the relays or the node. A claim window of 0 days
+/// forfeits a slashed bond to the node before its winner is asked for an
+/// invoice; it is checked while bonds are off too, because bonds slashed
+/// earlier are still paid out then.
+fn validate_nonzero_settings(settings: &Settings) -> Result<(), MostroError> {
+    let mostro = &settings.mostro;
+    let bond = settings.anti_abuse_bond.as_ref();
+    let values = [
+        (
+            "publish_relays_interval",
+            Some(mostro.publish_relays_interval),
+        ),
+        (
+            "publish_mostro_info_interval",
+            Some(mostro.publish_mostro_info_interval),
+        ),
+        (
+            "user_rates_sent_interval_seconds",
+            Some(mostro.user_rates_sent_interval_seconds),
+        ),
+        (
+            "lightning.payment_retries_interval",
+            Some(settings.lightning.payment_retries_interval),
+        ),
+        (
+            "anti_abuse_bond.payout_claim_window_days",
+            bond.map(|bond| bond.payout_claim_window_days),
+        ),
+    ];
+    match values.iter().find(|(_, value)| *value == Some(0)) {
+        Some((name, _)) => Err(MostroInternalErr(ServiceError::IOError(format!(
+            "{name} must be greater than 0"
+        )))),
+        None => Ok(()),
+    }
 }
 
 /// `[health]`: `lnd_unsynced_fail_after` must exceed the 60 s after which
@@ -411,9 +580,7 @@ fn validate_reputation_export(
         return fail("issuer_key_env must name an environment variable");
     }
     if name.trim() != name {
-        return fail(&format!(
-            "issuer_key_env `{name}` has leading or trailing spaces"
-        ));
+        return fail("issuer_key_env has leading or trailing spaces");
     }
     Ok(())
 }
@@ -462,9 +629,14 @@ fn validate_reputation_import(
         if issuer.keys.is_empty() {
             return fail(format!("issuer `{name}` has no keys"));
         }
-        for key in &issuer.keys {
+        for (place, key) in issuer.keys.iter().enumerate() {
+            // Not repeated: it may be a private key, put here by mistake.
             let Ok(parsed) = nostr_sdk::prelude::PublicKey::parse(key.trim()) else {
-                return fail(format!("issuer `{name}` has an invalid key `{key}`"));
+                return fail(format!(
+                    "issuer `{name}` has an invalid key (number {} of {})",
+                    place + 1,
+                    issuer.keys.len()
+                ));
             };
             if let Some(other) = owners.insert(parsed, name) {
                 return fail(format!(
@@ -479,15 +651,16 @@ fn validate_reputation_import(
 /// `serbero_pubkey`, when set, must be an npub or a hex public key. Checked at
 /// load so a typo stops the daemon instead of silently running without the
 /// assistant it was configured with. A blank value means none, like a blank
-/// `MOSTRO_NSEC_PRIVKEY`.
+/// `MOSTRO_NSEC_PRIVKEY`. The error does not repeat the value: it may be a
+/// private key, put here by mistake.
 fn validate_serbero_pubkey(serbero_pubkey: Option<&str>) -> Result<(), MostroError> {
     let Some(key) = serbero_pubkey.filter(|key| !key.trim().is_empty()) else {
         return Ok(());
     };
     nostr_sdk::prelude::PublicKey::parse(key.trim()).map_err(|_| {
-        MostroInternalErr(ServiceError::IOError(format!(
-            "serbero_pubkey ({key}) is not a valid npub or hex public key"
-        )))
+        MostroInternalErr(ServiceError::IOError(
+            "serbero_pubkey is not a valid npub or hex public key".to_string(),
+        ))
     })?;
     Ok(())
 }
@@ -611,9 +784,14 @@ fn load_configuration_file(config_path: Option<String>) -> Result<(), MostroErro
             .map_err(|e| MostroInternalErr(ServiceError::IOError(e.to_string())))?,
     );
 
-    // Parse TOML content
-    let mut settings: Settings = toml::from_str(&contents)
-        .map_err(|e| MostroInternalErr(ServiceError::IOError(e.to_string())))?;
+    // Parse TOML content. `[liquidity]` is not one of Mostro's sections; it is read below.
+    let mut settings: Settings = parse_settings_text(&contents, &["liquidity"], |place| {
+        tracing::warn!(
+            "{place}: this is not a setting of this version and has no effect. \
+             Check how it is spelled, or remove it."
+        );
+    })
+    .map_err(|reason| MostroInternalErr(ServiceError::IOError(reason)))?;
 
     // bipnip: the `[liquidity]` section is read by the module that uses it.
     crate::app::liquidity_bond::load_settings(&contents)?;
@@ -817,6 +995,28 @@ mod tests {
         assert_eq!(settings.nostr.nsec_privkey.expose_secret(), "nsec_from_env");
     }
 
+    #[tokio::test]
+    async fn the_start_says_which_bonds_are_on() {
+        use crate::app::context::test_utils::{logged_on_this_thread, test_settings};
+        use crate::app::liquidity_bond;
+        let _ = crate::config::MOSTRO_CONFIG.set(test_settings());
+        // A test that loads a settings file can change the liquidity settings once, meanwhile.
+        let before = liquidity_bond::settings().bonds;
+        let (_, logs) = logged_on_this_thread(async { log_settings_loaded() }).await;
+        let after = liquidity_bond::settings().bonds;
+        let word = |on: bool| if on { "on" } else { "off" };
+        let trade = word(Settings::is_bond_enabled());
+        assert!(
+            [before, after]
+                .into_iter()
+                .any(|liquidity| logs.contains(&format!(
+                    "Trade bonds: {trade}, liquidity bonds: {}",
+                    word(liquidity)
+                ))),
+            "{logs}"
+        );
+    }
+
     #[test]
     fn toml_parses_without_nsec_privkey_field() {
         // Operators who rely exclusively on MOSTRO_NSEC_PRIVKEY should be able
@@ -947,6 +1147,35 @@ mod reputation_import_validation_tests {
             ..Default::default()
         };
         assert!(reason(validate_reputation_export(&padded)).contains("issuer_key_env"));
+    }
+
+    /// The errors end up in the terminal and in the journal. A private key that is put where a
+    /// public key or the name of a variable belongs must not.
+    #[test]
+    fn a_private_key_in_the_wrong_setting_is_not_repeated() {
+        use crate::config::types::ReputationExportSettings;
+        let nsec = Keys::generate().secret_key().to_bech32().unwrap();
+        let good = Keys::generate().public_key().to_hex();
+        let export = ReputationExportSettings {
+            issuer_key_env: format!("{nsec} "),
+            ..Default::default()
+        };
+        for (setting, result) in [
+            ("serbero_pubkey", validate_serbero_pubkey(Some(&nsec))),
+            (
+                "invalid key (number 2 of 2)",
+                validate_reputation_import(&import(vec![("a", vec![good, nsec.clone()])])),
+            ),
+            ("issuer_key_env", validate_reputation_export(&export)),
+            (
+                "issuer_key_env",
+                crate::config::secret::load_reputation_issuer_keys(&nsec).map(|_| ()),
+            ),
+        ] {
+            let said = reason(result);
+            assert!(said.contains(setting), "it names the place: {setting}");
+            assert!(!said.contains(&nsec), "{setting}: the key is repeated");
+        }
     }
 
     /// Core signs at most `ATTESTATION_LIFETIME_SECS` (7 days); a longer
@@ -1353,6 +1582,104 @@ mod startup_validation_tests {
     }
 
     #[test]
+    fn a_dev_fee_that_is_not_a_number_is_rejected() {
+        // NaN is neither below the minimum nor above the maximum.
+        let mut settings = base_settings();
+        settings.mostro.dev_fee_percentage = f64::NAN;
+        let err = validate_mostro_settings(&settings).expect_err("NaN must fail");
+        assert!(
+            err.to_string().contains("dev_fee_percentage (NaN)"),
+            "unexpected message: {err}"
+        );
+    }
+
+    #[test]
+    fn a_fee_outside_its_range_is_rejected() {
+        let mut settings = base_settings();
+        // 0.6 is what an operator writes for 0.6%, and it takes 60%.
+        for fee in [0.6, 0.11, -0.01, f64::NAN, f64::INFINITY] {
+            settings.mostro.fee = fee;
+            let err = validate_mostro_settings(&settings).expect_err("the fee must fail");
+            assert!(
+                err.to_string()
+                    .contains(&format!("fee ({fee}) must be between 0 and 0.1")),
+                "unexpected message: {err}"
+            );
+        }
+        for fee in [0.0, 0.006, 0.01, 0.1] {
+            settings.mostro.fee = fee;
+            validate_mostro_settings(&settings).expect("an ordinary fee starts");
+        }
+    }
+
+    #[test]
+    fn a_zero_that_never_waits_is_rejected() {
+        // The shipped file starts, without a bond section.
+        let shipped: Settings = toml::from_str(include_str!("../../settings.tpl.toml")).unwrap();
+        assert!(shipped.anti_abuse_bond.is_none());
+        validate_mostro_settings(&shipped).expect("the shipped settings start");
+
+        type SetZero = fn(&mut Settings);
+        let cases: [(SetZero, &str); 5] = [
+            (
+                |s| s.mostro.publish_relays_interval = 0,
+                "publish_relays_interval",
+            ),
+            (
+                |s| s.mostro.publish_mostro_info_interval = 0,
+                "publish_mostro_info_interval",
+            ),
+            (
+                |s| s.mostro.user_rates_sent_interval_seconds = 0,
+                "user_rates_sent_interval_seconds",
+            ),
+            (
+                |s| s.lightning.payment_retries_interval = 0,
+                "lightning.payment_retries_interval",
+            ),
+            (
+                // Bonds are off here: payouts of bonds slashed before go on.
+                |s| {
+                    s.anti_abuse_bond = Some(AntiAbuseBondSettings {
+                        payout_claim_window_days: 0,
+                        ..Default::default()
+                    })
+                },
+                "anti_abuse_bond.payout_claim_window_days",
+            ),
+        ];
+        for (set_zero, name) in cases {
+            let mut settings = shipped.clone();
+            set_zero(&mut settings);
+            let err = validate_mostro_settings(&settings).expect_err(name);
+            assert!(
+                err.to_string()
+                    .contains(&format!("{name} must be greater than 0")),
+                "unexpected message: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_unfinished_payer_history_cannot_be_turned_on() {
+        let mut settings = base_settings();
+        settings.payer_history = Some(PayerHistorySettings {
+            enabled: true,
+            ..Default::default()
+        });
+        let err = validate_mostro_settings(&settings).expect_err("it is not finished");
+        assert!(
+            err.to_string()
+                .contains("payer_history.enabled must be false"),
+            "unexpected message: {err}"
+        );
+        for off in [None, Some(PayerHistorySettings::default())] {
+            settings.payer_history = off;
+            validate_mostro_settings(&settings).expect("without it the node starts");
+        }
+    }
+
+    #[test]
     fn negative_routing_fee_floor_is_rejected() {
         let mut settings = base_settings();
         settings.mostro.min_routing_fee_sats = -1;
@@ -1717,6 +2044,29 @@ mod env_file_tests {
         std::fs::create_dir_all(dir.join(ENV_FILENAME)).expect("create .env dir");
         load_env_file(&dir);
     }
+
+    #[tokio::test]
+    async fn a_broken_env_line_is_reported_and_never_shown() {
+        use crate::app::context::test_utils::logged_on_this_thread;
+        const SECRET: &str = "thisvaluemuststayunseen";
+        let dir = temp_dir("broken-env");
+        for line in [
+            // Without its closing quote a value runs to the end of the file.
+            format!("MOSTRO_TEST_BROKEN_ENV='{SECRET}\nMOSTRO_TEST_BROKEN_ENV_NEXT=1\n"),
+            format!("MOSTRO_TEST_BROKEN_ENV=\"{SECRET}\n"),
+            format!("MOSTRO_TEST_BROKEN_ENV {SECRET}\n"),
+            format!("MOSTRO_TEST_BROKEN_ENV={SECRET} {SECRET}\n"),
+        ] {
+            std::fs::write(dir.join(ENV_FILENAME), &line).expect("write .env");
+            let (_, logs) = logged_on_this_thread(async { load_env_file(&dir) }).await;
+            assert!(!logs.contains(SECRET), "{line}: {logs}");
+            assert!(
+                logs.contains("Failed to load environment file")
+                    && logs.contains("Falling back to settings.toml"),
+                "{line}: {logs}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1782,5 +2132,225 @@ mod init_configuration_file_tests {
             err.starts_with("dev_fee_percentage (99) exceeds maximum"),
             "unexpected message: {err}"
         );
+    }
+
+    /// The shipped template with `line` in place of the first line that starts with `key`, and
+    /// the number of that line.
+    fn template_with(key: &str, line: &str) -> (String, usize) {
+        let mut lines: Vec<&str> = include_str!("../../settings.tpl.toml").lines().collect();
+        let at = lines
+            .iter()
+            .position(|l| l.starts_with(key))
+            .expect("the template has the key");
+        lines[at] = line;
+        (lines.join("\n"), at + 1)
+    }
+
+    #[tokio::test]
+    async fn a_line_that_cannot_be_read_is_named_and_never_shown() {
+        use crate::app::context::test_utils::logged_on_this_thread;
+        // Made of short words, as the name of a setting is.
+        const SECRET: &str = "this_value_must_stay_unseen";
+        let dir = temp_config_dir("unseen-line");
+        let config_path = Some(dir.to_string_lossy().into_owned());
+        for (key, line, secret) in [
+            // The syntax is wrong: no quotes, one missing, one too many.
+            ("nsec_privkey", format!("nsec_privkey = {SECRET}"), SECRET),
+            ("nsec_privkey", format!("nsec_privkey = '{SECRET}"), SECRET),
+            ("nsec_privkey", format!("nsec_privkey = \"{SECRET}"), SECRET),
+            (
+                "nsec_privkey",
+                format!("nsec_privkey = '{SECRET}''"),
+                SECRET,
+            ),
+            // The type is wrong: serde quotes the value it refuses.
+            ("nsec_privkey", "nsec_privkey = 48151623".into(), "48151623"),
+            (
+                "nsec_privkey",
+                format!("nsec_privkey = ['{SECRET}']"),
+                SECRET,
+            ),
+            ("port", "auth_token = 48151623".into(), "48151623"),
+            ("port", "port = 48151623".into(), "48151623"),
+            ("port", format!("port = '{SECRET}'"), SECRET),
+            ("pow", format!("transport = '{SECRET}'"), SECRET),
+            // The value stands where a key belongs: in a section that refuses unknown keys, and
+            // twice.
+            (
+                "[lightning]",
+                format!("cashu.{SECRET} = ''\n[lightning]"),
+                SECRET,
+            ),
+            (
+                "nsec_privkey",
+                format!("nsec_privkey = {{ {SECRET} = 1, {SECRET} = 2 }}"),
+                SECRET,
+            ),
+        ] {
+            let (settings, number) = template_with(key, &line);
+            std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
+            let (error, logs) =
+                logged_on_this_thread(async { load_configuration_file(config_path.clone()) }).await;
+            let error = error.expect_err("the line must stop the load");
+            let shown = init_configuration_file(config_path.clone()).expect_err("so must it here");
+            for text in [&shown, &error.to_string(), &format!("{error:?}"), &logs] {
+                assert!(!text.contains(secret), "{line}: {text}");
+            }
+            // The operator still learns where to look.
+            assert!(
+                shown.starts_with(&format!("settings.toml line {number}, column ")),
+                "{line}: {shown}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_section_or_key_is_reported_once_and_by_its_place_only() {
+        use crate::app::context::test_utils::logged_on_this_thread;
+        // Made of short words, as the name of a setting is.
+        const SECRET: &str = "this_value_must_stay_unseen";
+        let dir = temp_config_dir("unknown-keys");
+        let config_path = Some(dir.to_string_lossy().into_owned());
+        // The dev fee ends the load, after the file has been read.
+        let shipped = include_str!("../../settings.tpl.toml")
+            .replace("dev_fee_percentage = ", "dev_fee_percentage = 99.0 # was: ");
+        let misspelt = format!(
+            "{}\n\
+             [liquidity]\n\
+             bonds = false\n\
+             [anti_abuse_bonds]\n\
+             enabled = true\n\
+             note = '{SECRET}'\n\
+             [anti_abuse_bond]\n\
+             slash_on_lost_dispute = true\n\
+             [price.providers.yadio]\n\
+             tokn = '{SECRET}'\n",
+            shipped.replace(
+                "[nostr]\n",
+                &format!("[nostr]\nnsec_privkye = '{SECRET}'\n{SECRET} = ''\n")
+            ),
+        );
+        for (settings, unknown) in [
+            (shipped, vec![]),
+            (
+                misspelt,
+                vec![
+                    ("nsec_privkye = ", 1),
+                    // The value stands where its key belongs.
+                    (SECRET, 1),
+                    ("[anti_abuse_bonds]", 2),
+                    // Retired: an old file that still has it goes on loading.
+                    ("slash_on_lost_dispute = ", 1),
+                    ("tokn = ", 1),
+                ],
+            ),
+        ] {
+            std::fs::write(dir.join("settings.toml"), &settings).expect("write settings.toml");
+            let (loaded, logs) =
+                logged_on_this_thread(async { init_configuration_file(config_path.clone()) }).await;
+            let refusal = loaded.expect_err("the dev fee must stop the load");
+            assert!(refusal.starts_with("dev_fee_percentage (99)"), "{refusal}");
+            for (start, column) in &unknown {
+                let line = settings.lines().position(|l| l.starts_with(start));
+                let line = line.expect("the file has the line") + 1;
+                let place = format!("settings.toml line {line}, column {column}: this is not");
+                assert_eq!(logs.matches(&place).count(), 1, "{start}: {logs}");
+            }
+            assert_eq!(logs.matches("WARN").count(), unknown.len(), "{logs}");
+            // Neither what stands there nor a name.
+            for hidden in [SECRET, "nsec_privkye", "anti_abuse_bonds", "tokn"] {
+                assert!(!logs.contains(hidden), "{hidden}: {logs}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_place_of_an_unknown_key_is_found_wherever_it_stands() {
+        #[derive(serde::Deserialize)]
+        struct File {
+            #[serde(rename = "one.part")]
+            one: Option<Part>,
+            many: Vec<Part>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Part {
+            #[serde(default)]
+            size: u8,
+        }
+        let text = "\
+            'one.part' = { size = 1, 'x.y' = 2 }\n\
+            many = [\n\
+            \x20 { size = 3, elsewhere = 9 },\n\
+            \x20 { size = 4, \"\\u0066ar\" = 5 },\n\
+            ]\n\
+            here.and.there = 6\n\
+            [other]\n\
+            size = 7\n\
+            [elsewhere]\n\
+            size = 8\n";
+        let mut places = vec![];
+        let file: File = parse_settings_text(text, &["elsewhere"], |place| {
+            places.push(place.to_string());
+        })
+        .expect("the text is read");
+        assert_eq!(file.one.map(|part| part.size), Some(1));
+        assert_eq!(
+            file.many.iter().map(|part| part.size).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        places.sort();
+        assert_eq!(
+            places,
+            [
+                "settings.toml line 1, column 26",
+                // Only a section of that name is read elsewhere, not a key in another one.
+                "settings.toml line 3, column 15",
+                "settings.toml line 4, column 15",
+                "settings.toml line 6, column 1",
+                "settings.toml line 7, column 2",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_value_refused_while_it_is_read_keeps_its_reason() {
+        let dir = temp_config_dir("reason-kept");
+        let config_path = Some(dir.to_string_lossy().into_owned());
+        for (key, line, reason) in [
+            ("port", "port = 'abc'", "expected u16"),
+            ("relays", "", "missing field `relays`"),
+            (
+                "[health]",
+                "[cashu]\nmint_url = 'https://mint.example.com'\n[health]",
+                "unknown field, expected ",
+            ),
+            (
+                "pow",
+                "transport = 'gift-wrap'",
+                "transport = \"gift-wrap\" (protocol v1) is no longer supported",
+            ),
+            ("pow", "transport = 'pigeon'", "expected \"nip44\""),
+            (
+                "hold_invoice_expiration_window",
+                "hold_invoice_expiration_window = 0",
+                "hold_invoice_expiration_window must be greater than 0",
+            ),
+            (
+                "[health]",
+                "[anti_abuse_bond]\nslash_node_share_pct = 1.5\n[health]",
+                "slash_node_share_pct must be in [0.0, 1.0], got 1.5",
+            ),
+            (
+                "[health]",
+                "[anti_abuse_bond]\nmaker_bond_payment_timeout_seconds = 0\n[health]",
+                "maker_bond_payment_timeout_seconds must be greater than 0",
+            ),
+        ] {
+            let (settings, _) = template_with(key, line);
+            std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
+            let shown = init_configuration_file(config_path.clone())
+                .expect_err("the line must stop the load");
+            assert!(shown.contains(reason), "{line}: {shown}");
+        }
     }
 }
