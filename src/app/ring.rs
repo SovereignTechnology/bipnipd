@@ -239,6 +239,31 @@ async fn advance(
     Ok(false)
 }
 
+/// Opens a ring that is in `from`, unless half of its window is over; false when it did not open.
+/// The clock is read with the write lock held: waiting for that can take seconds, and the other
+/// half of the window is the members' time to open their channels.
+async fn open_in_time(
+    pool: &SqlitePool,
+    id: Uuid,
+    from: &str,
+    half: u64,
+    clock: Clock<'_>,
+) -> Result<bool, MostroError> {
+    let mut tx = crate::db::begin_write(pool).await.map_err(db_err)?;
+    if clock() >= half {
+        return Ok(false);
+    }
+    let done = sqlx::query("UPDATE ring_offers SET status = ? WHERE id = ? AND status = ?")
+        .bind(OPEN)
+        .bind(id.to_string())
+        .bind(from)
+        .execute(&mut *tx)
+        .await
+        .map_err(db_err)?;
+    tx.commit().await.map_err(db_err)?;
+    Ok(done.rows_affected() == 1)
+}
+
 /// A ring with a roster, as one of its members finds it.
 struct Seated {
     ring: Ring,
@@ -853,15 +878,15 @@ async fn ring_commit_action(
     msg: Message,
     event: &UnwrappedMessage,
 ) -> Result<(), MostroError> {
-    ring_commit_at(ctx, msg, event, now()).await
+    ring_commit_at(ctx, msg, event, &now).await
 }
 
-/// [`ring_commit_action`] at `now`.
+/// [`ring_commit_action`] by `clock`.
 async fn ring_commit_at(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
-    now: u64,
+    clock: Clock<'_>,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let id = order_id(&msg)?;
@@ -879,7 +904,7 @@ async fn ring_commit_at(
             _ => refuse(CantDoReason::InvalidParameters),
         })?;
     if seated.status != COMMITTING {
-        return tell_again(pool, id, &seated, now).await;
+        return tell_again(pool, id, &seated, clock()).await;
     }
 
     let stored = sqlx::query(
@@ -910,18 +935,17 @@ async fn ring_commit_at(
         }
         return Ok(());
     }
-    if now >= half_over(&ring, ring.window_ends_at()) {
-        // Too late to open: the ring ends here, and no member failed another.
-        if close(pool, id, &[COMMITTING], PARTIAL, now).await? {
-            sync_order_event(ctx, id).await;
-        }
-        return Ok(());
-    }
     // Only the handler that moves the ring to `open` sends the commits out.
-    if !advance(pool, id, &[COMMITTING], OPEN).await? {
-        return Ok(());
+    let half = half_over(&ring, ring.window_ends_at());
+    if open_in_time(pool, id, COMMITTING, half, clock).await? {
+        return send_open(id, &ring, &members).await;
     }
-    send_open(id, &ring, &members).await
+    // Too late to open: the ring ends here, and no member failed another. One that another
+    // handler has opened is not in `committing` any more, and stays open.
+    if close(pool, id, &[COMMITTING], PARTIAL, clock()).await? {
+        sync_order_event(ctx, id).await;
+    }
+    Ok(())
 }
 
 /// Tells a member of a ring past its commits again what this instance last had to tell it:
@@ -1121,11 +1145,8 @@ async fn bonding_step(
             liquidity_bond::note_graph_before(pool, bond.id, &before).await?;
         }
         // The graph may have taken what was left of the first half.
-        if clock() < half {
-            if advance(pool, id, &[BONDING], OPEN).await? {
-                send_open(id, &ring, &members).await?;
-            }
-            return Ok(());
+        if open_in_time(pool, id, BONDING, half, clock).await? {
+            return send_open(id, &ring, &members).await;
         }
     }
 
@@ -2031,6 +2052,7 @@ mod tests {
     use secp256k1::{Secp256k1, SecretKey};
     use sqlx::sqlite::SqlitePoolOptions;
     use sqlx::AssertSqlSafe;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
 
     /// A node runner: an identity key, a trade key, and a node key the identity is bound to.
@@ -2347,6 +2369,17 @@ mod tests {
         ring: &Ring,
         now: u64,
     ) -> Result<(), MostroError> {
+        commit_by(ctx, id, party, ring, &|| now).await
+    }
+
+    /// As [`commit`], by this clock.
+    async fn commit_by(
+        ctx: &AppContext,
+        id: Uuid,
+        party: &Party,
+        ring: &Ring,
+        clock: Clock<'_>,
+    ) -> Result<(), MostroError> {
         let commit = RingPayload::Commit(RingCommit::sign(ring, &party.identity));
         let payload = Some(Payload::Ring(commit));
         let msg = Message::new_order(Some(id), Some(7), None, Action::RingCommit, payload);
@@ -2357,7 +2390,7 @@ mod tests {
             identity: party.identity.public_key(),
             created_at: Timestamp::now(),
         };
-        ring_commit_at(ctx, msg, &event, now).await
+        ring_commit_at(ctx, msg, &event, clock).await
     }
 
     /// What this instance will publish about the channels of `ring`, one result per channel owed.
@@ -3900,6 +3933,68 @@ mod tests {
             assert_eq!(status(&ctx, id).await, state, "{case}");
             let released = states_of(&ctx, id).await == [liquidity_bond::RELEASED; 2];
             assert_eq!(released, state == CANCELED, "{case}");
+        }
+    }
+
+    /// Runs `step` beside another writer that gets to the database before each of its turns, and
+    /// keeps it for a second of `time`. Returns when the ring opened, if it did.
+    async fn beside_a_writer(
+        ctx: &AppContext,
+        id: Uuid,
+        time: &AtomicU64,
+        step: impl Future<Output = Result<(), MostroError>>,
+    ) -> Option<u64> {
+        let mut opened = None;
+        let writer = async {
+            loop {
+                let mut held = ctx.pool().acquire().await.unwrap();
+                let row = offer_by_id(&mut *held, id).await.unwrap().unwrap();
+                let at = time.fetch_add(1, Ordering::SeqCst);
+                if row.status == OPEN {
+                    opened.get_or_insert(at);
+                }
+            }
+        };
+        tokio::select! {
+            done = step => done.unwrap(),
+            () = writer => {}
+        }
+        let open = status(ctx, id).await == OPEN;
+        open.then(|| opened.unwrap_or_else(|| time.load(Ordering::SeqCst)))
+    }
+
+    /// Another writer may keep the database for seconds, also between the last look at the clock
+    /// and the opening.
+    #[tokio::test]
+    async fn the_time_a_ring_waits_for_the_database_counts() {
+        let ctx = ctx().await;
+        for bonds in [false, true] {
+            let mut late = Vec::new();
+            let mut ends = Vec::new();
+            for left in 1..=30 {
+                let node = testing::MockNode::new();
+                let time = AtomicU64::new(0);
+                let clock = || time.load(Ordering::SeqCst);
+                let (half, opened) = if bonds {
+                    let (id, half) = paid_on(&ctx, &node, 3_600, 2).await;
+                    time.store(half - left, Ordering::SeqCst);
+                    let step = bonding_step(ctx.pool(), &*node, id, &clock);
+                    (half, beside_a_writer(&ctx, id, &time, step).await)
+                } else {
+                    let parties = [Party::new(), Party::new()];
+                    let (id, ring) = filled(&ctx, &parties).await;
+                    commit(&ctx, id, &parties[0], &ring).await.unwrap();
+                    let half = ring.created_at + ring.terms.open_window_secs / 2;
+                    time.store(half - left, Ordering::SeqCst);
+                    let step = commit_by(&ctx, id, &parties[1], &ring, &clock);
+                    (half, beside_a_writer(&ctx, id, &time, step).await)
+                };
+                late.extend(opened.filter(|at| *at >= half).map(|at| (left, at - half)));
+                ends.push(opened.is_some());
+            }
+            assert!(late.is_empty(), "opened late (left, by): {late:?}");
+            // The waits took the rest of the half when little was left, and only then.
+            assert!(!ends[0] && ends[29], "{ends:?}");
         }
     }
 
