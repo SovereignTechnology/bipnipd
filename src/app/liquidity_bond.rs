@@ -2446,13 +2446,15 @@ mod tests {
 
     #[test]
     fn a_line_that_cannot_be_read_is_named_and_never_shown() {
-        const SECRET: &str = "nsec1thismuststayunseen";
+        const SECRET: &str = "thisvaluemuststayunseen";
         for text in [
             // The whole file is read here, so the broken line can be one of another section.
             format!("[nostr]\nnsec_privkey = '{SECRET}\n"),
             format!("[nostr]\nnsec_privkey = {SECRET}\n"),
             format!("[liquidity]\nbonds = '{SECRET}'\n"),
             format!("[liquidity]\nmax_bond_sat = ['{SECRET}']\n"),
+            // The value stands where its key belongs.
+            format!("[liquidity]\n{SECRET} = 1\n"),
         ] {
             let error = parse_settings(&text).unwrap_err();
             let shown = error.to_string();

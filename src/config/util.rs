@@ -58,8 +58,8 @@ fn load_env_file(settings_dir: &std::path::Path) {
 /// key, and the message ends up on the terminal and in the journal. That rules
 /// out toml's own `Display` and `Debug`, which repeat the text.
 ///
-/// `ignored` gets the path of every key that `T` has no field for; a section it
-/// does not know comes as one key.
+/// `ignored` gets the path of every key that `T` has no field for, as it may be
+/// shown ([`shown_name`]); a section it does not know comes as one key.
 pub(crate) fn parse_settings_text<T: DeserializeOwned>(
     text: &str,
     mut ignored: impl FnMut(&str),
@@ -77,7 +77,7 @@ pub(crate) fn parse_settings_text<T: DeserializeOwned>(
         toml::Deserializer::parse(text).map_err(|e| refusal(e.span(), e.message().to_string()))?;
     serde_ignored::deserialize(parsed, |path| {
         // An optional section stands in the path as a key named `?`.
-        ignored(&path.to_string().replace(".?", ""))
+        ignored(&shown_name(&path.to_string().replace(".?", "")))
     })
     .map_err(|e| refusal(e.span(), reason_without_value(e.message())))
 }
@@ -85,12 +85,11 @@ pub(crate) fn parse_settings_text<T: DeserializeOwned>(
 /// Why a value was refused, without the value: serde quotes it (``invalid type:
 /// integer `5`, expected a string``), and it can be a key or a token. What was
 /// expected comes last and is kept. A message is passed on whole only when it is
-/// known to hold no secret: a key's name, or a refusal worded in
-/// `config::types`.
+/// known to hold no secret: the name of a setting that is missing, or a refusal
+/// worded in `config::types`.
 fn reason_without_value(message: &str) -> String {
-    const SHOWN_WHOLE: [&str; 6] = [
+    const SHOWN_WHOLE: [&str; 5] = [
         "missing field ",
-        "unknown field ",
         "slash_node_share_pct must ",
         "maker_bond_payment_timeout_seconds must ",
         "hold_invoice_expiration_window must ",
@@ -99,10 +98,32 @@ fn reason_without_value(message: &str) -> String {
     if SHOWN_WHOLE.iter().any(|start| message.starts_with(start)) {
         return message.to_string();
     }
+    if let Some(unknown) = message.strip_prefix("unknown field `") {
+        return match unknown.rsplit_once("`, expected ") {
+            Some((name, expected)) => {
+                format!("unknown field `{}`, expected {expected}", shown_name(name))
+            }
+            None => "unknown field".to_string(),
+        };
+    }
     match message.rsplit_once(" expected ") {
         Some((_, expected)) => format!("wrong type or value, expected {expected}"),
         None => "wrong type or value".to_string(),
     }
+}
+
+/// The path of a key as it may be printed. A value pasted to the wrong side of
+/// the `=` is a key, so a name that no setting has is not shown: names are made
+/// of short words, and a private key or a token is one long one.
+fn shown_name(path: &str) -> String {
+    let is_word = |word: &str| {
+        word.len() <= 20 && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    let shown = |key: &str| key.split('_').all(is_word);
+    let keys = path.split('.');
+    keys.map(|key| if shown(key) { key } else { "(not shown)" })
+        .collect::<Vec<_>>()
+        .join(".")
 }
 
 /// Log the node's pubkey, then that the settings loaded, then which bonds are
@@ -1975,7 +1996,7 @@ mod env_file_tests {
     #[tokio::test]
     async fn a_broken_env_line_is_reported_and_never_shown() {
         use crate::app::context::test_utils::logged_on_this_thread;
-        const SECRET: &str = "nsec1thismuststayunseen";
+        const SECRET: &str = "thisvaluemuststayunseen";
         let dir = temp_dir("broken-env");
         for line in [
             // Without its closing quote a value runs to the end of the file.
@@ -2076,7 +2097,7 @@ mod init_configuration_file_tests {
     #[tokio::test]
     async fn a_line_that_cannot_be_read_is_named_and_never_shown() {
         use crate::app::context::test_utils::logged_on_this_thread;
-        const SECRET: &str = "nsec1thismuststayunseen";
+        const SECRET: &str = "thisvaluemuststayunseen";
         let dir = temp_config_dir("unseen-line");
         let config_path = Some(dir.to_string_lossy().into_owned());
         for (key, line, secret) in [
@@ -2100,6 +2121,18 @@ mod init_configuration_file_tests {
             ("port", "port = 48151623".into(), "48151623"),
             ("port", format!("port = '{SECRET}'"), SECRET),
             ("pow", format!("transport = '{SECRET}'"), SECRET),
+            // The value stands where a key belongs: in a section that refuses unknown keys, and
+            // twice.
+            (
+                "[lightning]",
+                format!("cashu.{SECRET} = ''\n[lightning]"),
+                SECRET,
+            ),
+            (
+                "nsec_privkey",
+                format!("nsec_privkey = {{ {SECRET} = 1, {SECRET} = 2 }}"),
+                SECRET,
+            ),
         ] {
             let (settings, number) = template_with(key, &line);
             std::fs::write(dir.join("settings.toml"), settings).expect("write settings.toml");
@@ -2121,7 +2154,7 @@ mod init_configuration_file_tests {
     #[tokio::test]
     async fn an_unknown_section_or_key_is_reported_once_and_by_name_only() {
         use crate::app::context::test_utils::logged_on_this_thread;
-        const SECRET: &str = "nsec1thismuststayunseen";
+        const SECRET: &str = "thisvaluemuststayunseen";
         let dir = temp_config_dir("unknown-keys");
         let config_path = Some(dir.to_string_lossy().into_owned());
         // The dev fee ends the load, after the file has been read.
@@ -2140,7 +2173,7 @@ mod init_configuration_file_tests {
              tokn = '{SECRET}'\n",
             shipped.replace(
                 "[nostr]\n",
-                &format!("[nostr]\nnsec_privkye = '{SECRET}'\n")
+                &format!("[nostr]\nnsec_privkye = '{SECRET}'\n{SECRET} = ''\n")
             ),
         );
         for (settings, unknown) in [
@@ -2149,6 +2182,8 @@ mod init_configuration_file_tests {
                 misspelt,
                 vec![
                     "nostr.nsec_privkye",
+                    // The value stands where its key belongs.
+                    "nostr.(not shown)",
                     "anti_abuse_bonds",
                     // Retired: an old file that still has it goes on loading.
                     "anti_abuse_bond.slash_on_lost_dispute",
