@@ -389,7 +389,7 @@ checksum = "c300c948b2ff78c965ea3a613372352125448a22f1acf49e95e3878149824091"
 dependencies = [
  "bitcoin",
  "lightning",
- "lightning-invoice 0.34.1",
+ "lightning-invoice",
 ]
 
 [[package]]
@@ -573,7 +573,7 @@ dependencies = [
  "cbor-diag",
  "ciborium",
  "lightning",
- "lightning-invoice 0.34.1",
+ "lightning-invoice",
  "once_cell",
  "serde",
  "serde_json",
@@ -658,7 +658,7 @@ dependencies = [
  "gloo-timers",
  "jsonwebtoken",
  "lightning",
- "lightning-invoice 0.34.1",
+ "lightning-invoice",
  "regex",
  "ring",
  "rustls",
@@ -692,7 +692,7 @@ dependencies = [
  "getrandom 0.2.17",
  "jsonwebtoken",
  "lightning",
- "lightning-invoice 0.34.1",
+ "lightning-invoice",
  "parking_lot",
  "paste",
  "serde",
@@ -2227,21 +2227,10 @@ dependencies = [
  "dnssec-prover",
  "hashbrown 0.13.2",
  "libm",
- "lightning-invoice 0.34.1",
+ "lightning-invoice",
  "lightning-macros",
- "lightning-types 0.3.2",
+ "lightning-types",
  "possiblyrandom",
-]
-
-[[package]]
-name = "lightning-invoice"
-version = "0.33.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b39b494954ed8f1d774d86473224fadf9f0dfcca38c2d16a7dbdf2b5800c8943"
-dependencies = [
- "bech32 0.11.1",
- "bitcoin",
- "lightning-types 0.2.1",
 ]
 
 [[package]]
@@ -2252,7 +2241,7 @@ checksum = "47d83bd798e04ab9eecc8bbef1fa17d3808859bcdc0406bd16c55d51c8834444"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin",
- "lightning-types 0.3.2",
+ "lightning-types",
  "serde",
 ]
 
@@ -2265,15 +2254,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
-]
-
-[[package]]
-name = "lightning-types"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16acfbf632be138618a255b353b1c4577f06cf85972aff1cf59f46554528751f"
-dependencies = [
- "bitcoin",
 ]
 
 [[package]]
@@ -2455,7 +2435,7 @@ dependencies = [
  "easy-hasher",
  "fedimint-tonic-lnd",
  "futures",
- "lightning-invoice 0.33.3",
+ "lightning-invoice",
  "lnurl-rs",
  "mostro-core",
  "mutants",
