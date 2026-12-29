@@ -2827,6 +2827,20 @@ mod tests {
         let closed = opener.got(Action::RingClosed).await;
         assert_eq!(closed.len(), 2);
         assert_eq!(closed[1], closed[0], "the same report");
+
+        // The other member confirms it for the first time now. That is not a confirmation sent
+        // again: it is refused, and the report it got says already that the channel was not.
+        let receiver = at(&parties, &ring, 1);
+        let late = receiver
+            .send(
+                &ctx,
+                Some(id),
+                Action::RingEdgeVerified,
+                Some(edge(&ring, 1)),
+            )
+            .await;
+        assert_eq!(refused(late), CantDoReason::NotAllowedByStatus);
+        assert_eq!(receiver.count(Action::RingClosed).await, 1);
     }
 
     #[tokio::test]
