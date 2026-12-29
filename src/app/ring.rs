@@ -1359,11 +1359,20 @@ async fn confirm(pool: &SqlitePool, id: Uuid, opener: &str) -> Result<bool, Most
 /// outpoint that member reported. The opener is told; when every channel is confirmed the ring
 /// closes as a success. The same confirmation sent again is refused with `NotAllowedByStatus`
 /// while other channels are not confirmed, and answered with the closing report once the ring is
-/// over.
+/// over. If it was the last one and the ring is still open, it closes the ring.
 async fn ring_edge_verified_action(
     ctx: &AppContext,
     msg: Message,
     event: &UnwrappedMessage,
+) -> Result<(), MostroError> {
+    ring_edge_verified_action_at(ctx, msg, event, &now).await
+}
+
+async fn ring_edge_verified_action_at(
+    ctx: &AppContext,
+    msg: Message,
+    event: &UnwrappedMessage,
+    clock: Clock<'_>,
 ) -> Result<(), MostroError> {
     let pool = ctx.pool();
     let id = order_id(&msg)?;
@@ -1374,20 +1383,23 @@ async fn ring_edge_verified_action(
     edge.validate()
         .map_err(|_| refuse(CantDoReason::InvalidParameters))?;
     let seated = seated(pool, id, event).await?;
-    let now = now();
+    let now = clock();
     let opener = seated.previous();
     let same_channel = edge.ring_id == seated.ring.id()
         && opener.reported().as_ref() == Some(&edge.channel_point());
-    if !seated.is_open(now) {
-        if same_channel && opener.edge_verified {
-            return tell_again(pool, id, &seated, now).await;
+    let confirmed = if seated.is_open(now) {
+        if !same_channel {
+            return Err(refuse(CantDoReason::InvalidParameters));
         }
+        confirm(pool, id, &opener.identity).await?
+    } else if !same_channel || !opener.edge_verified {
         return Err(refuse(CantDoReason::NotAllowedByStatus));
-    }
-    if !same_channel {
-        return Err(refuse(CantDoReason::InvalidParameters));
-    }
-    let confirmed = confirm(pool, id, &opener.identity).await?;
+    } else if seated.status != OPEN {
+        return tell_again(pool, id, &seated, now).await;
+    } else {
+        // Its window is over: nothing is confirmed any more, but the ring can still be closed.
+        false
+    };
     if confirmed {
         tell(
             &opener.trade_pubkey,
@@ -1438,10 +1450,11 @@ fn closing_report(ring: &Ring, members: &[Member], bonds: &[liquidity_bond::Bond
 
 /// Ends a ring that has a roster, from one of `from` as `to` (`success` or `partial`), and tells
 /// every member which channels were confirmed and whose bond was taken. Does nothing if the ring
-/// was in none of them, and never ends a ring with a taken bond as a success: nobody could claim
-/// it. The bonds themselves are decided before this is called ([`judge`]); this only reports
-/// them. The end and this instance's account of each channel are stored together, or neither is:
-/// a ring that has ended is not looked at again.
+/// was in none of them, or if `to` is not how it ended: an open ring is a success exactly when
+/// every channel was confirmed and no bond was taken, which nobody could claim then. The bonds
+/// themselves are decided before this is called ([`judge`]); this only reports them. The end and
+/// this instance's account of each channel are stored together, or neither is: a ring that has
+/// ended is not looked at again.
 async fn close(
     pool: &SqlitePool,
     id: Uuid,
@@ -1458,9 +1471,12 @@ async fn close(
     for state in from {
         let closed = sqlx::query(
             "UPDATE ring_offers SET status = ?1 WHERE id = ?2 AND status = ?3 \
-             AND (?1 != 'success' OR NOT EXISTS (SELECT 1 FROM liquidity_bonds b \
+             AND ((?1 = 'success') = (ring_offers.status = 'open' \
+             AND NOT EXISTS (SELECT 1 FROM ring_members m WHERE m.ring_offer_id = ring_offers.id \
+             AND m.edge_verified = 0) \
+             AND NOT EXISTS (SELECT 1 FROM liquidity_bonds b \
              WHERE b.kind = 'ring' AND b.order_id = ring_offers.id \
-             AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited')))",
+             AND b.state IN ('slashed', 'claimed', 'paid', 'forfeited'))))",
         )
         .bind(to)
         .bind(id.to_string())
@@ -1529,16 +1545,13 @@ async fn close(
     Ok(true)
 }
 
-/// Ends a ring whose window is over, once its bonds are decided. It is a success if every channel
-/// was confirmed: then this instance stopped right after it stored the last confirmation, before it
-/// could close the ring.
+/// Ends a ring whose window is over. With every channel confirmed it is a success, and every bond
+/// goes back: this instance then stopped right after it stored the last confirmation, before it
+/// could close the ring. Otherwise it is closed as `partial`, once its bonds are decided.
 async fn close_overdue(pool: &SqlitePool, id: Uuid, now: u64) -> Result<(), MostroError> {
-    if !bonds_decided(pool, id).await? {
-        return Ok(());
-    }
-    let members = members_of(pool, id).await?;
-    let complete = members.iter().all(|member| member.edge_verified);
-    if !(complete && close(pool, id, &[OPEN], SUCCESS, now).await?) {
+    if close(pool, id, &[OPEN], SUCCESS, now).await? {
+        release_bonds_now(pool, id).await;
+    } else if bonds_decided(pool, id).await? {
         close(pool, id, &[OPEN, COMMITTING], PARTIAL, now).await?;
     }
     Ok(())
@@ -1758,9 +1771,8 @@ async fn ids(
 /// 1. rings whose slots did not fill before their expiry become `expired`, and the members that
 ///    had joined are told;
 /// 2. rings whose window has ended are closed ([`close_overdue`]), and every member is told which
-///    channels were confirmed (the channels that were opened stand); a ring with bonds only once
-///    [`bond_pass`] has decided them and the node has settled those that are taken. A ring that
-///    cannot be closed does not hold up the others, and the error is returned at the end;
+///    channels were confirmed (the channels that were opened stand). A ring that cannot be closed
+///    does not hold up the others, and the error is returned at the end;
 /// 3. order events that are behind are brought up to date, stopping at the first failure.
 async fn housekeeping_pass_with<F, Fut>(
     pool: &SqlitePool,
@@ -2806,66 +2818,102 @@ mod tests {
 
     #[tokio::test]
     async fn a_confirmation_sent_again_closes_a_ring_whose_last_one_was_only_stored() {
-        let ctx = ctx().await;
-        let parties = [Party::bonded(), Party::new()];
-        let (id, ring, _) = bonded(&ctx, &parties).await;
-        let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
-        report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
-        report(&ctx, id, b, Action::RingEdgeOpened, edge(&ring, 2)).await;
-        report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
-
-        // This instance stops right after storing the last confirmation.
-        let opener = b.identity.public_key().to_hex();
-        assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
-        assert_eq!(status(&ctx, id).await, OPEN);
-
-        report(&ctx, id, a, Action::RingEdgeVerified, edge(&ring, 2)).await;
-        assert_eq!(status(&ctx, id).await, SUCCESS);
-        for party in &parties {
-            assert!(closed_of(party).await.is_complete(&ring));
+        enum Recovery {
+            Retry,
+            LateRetry,
+            Housekeeping,
+            BondPass,
         }
-        let states = bond_states(&ctx, id, &parties, &ring).await;
-        assert_eq!(states, [liquidity_bond::RELEASED; 2]);
-    }
+        for recovery in [
+            Recovery::Retry,
+            Recovery::LateRetry,
+            Recovery::Housekeeping,
+            Recovery::BondPass,
+        ] {
+            let ctx = ctx().await;
+            let parties = [Party::bonded(), Party::new()];
+            let (id, ring, _) = bonded(&ctx, &parties).await;
+            let (a, b) = (at(&parties, &ring, 0), at(&parties, &ring, 1));
+            report(&ctx, id, a, Action::RingEdgeOpened, edge(&ring, 1)).await;
+            report(&ctx, id, b, Action::RingEdgeOpened, edge(&ring, 2)).await;
+            report(&ctx, id, b, Action::RingEdgeVerified, edge(&ring, 1)).await;
+            let end = ring.window_ends_at();
+            let late = Message::new_order(
+                Some(id),
+                Some(7),
+                None,
+                Action::RingEdgeVerified,
+                Some(Payload::Ring(edge(&ring, 2))),
+            );
+            let event = UnwrappedMessage {
+                message: late.clone(),
+                signature: None,
+                sender: a.trade.public_key(),
+                identity: a.identity.public_key(),
+                created_at: Timestamp::from(end),
+            };
+            if matches!(recovery, Recovery::LateRetry) {
+                // The same message cannot record the missing confirmation at the deadline.
+                let result =
+                    ring_edge_verified_action_at(&ctx, late.clone(), &event, &|| end).await;
+                assert_eq!(refused(result), CantDoReason::NotAllowedByStatus);
+            }
 
-    #[tokio::test]
-    async fn a_ring_whose_last_confirmation_was_only_stored_ends_with_its_window_as_a_success() {
-        let ctx = ctx().await;
-        for with_bond in [false, true] {
-            let creator = if with_bond {
-                Party::bonded()
-            } else {
-                Party::new()
-            };
-            let parties = [creator, Party::new()];
-            let (id, ring) = if with_bond {
-                let (id, ring, _) = bonded(&ctx, &parties).await;
-                (id, ring)
-            } else {
-                opened(&ctx, &parties).await
-            };
-            for (party, n) in parties.iter().zip(1..) {
-                report(&ctx, id, party, Action::RingEdgeOpened, edge(&ring, n)).await;
-            }
-            // This instance stops right after storing the last confirmation, and nobody sends one
-            // again before the window ends.
-            for party in &parties {
-                let opener = party.identity.public_key().to_hex();
-                assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
-            }
-            pass_at(&ctx, ring.window_ends_at()).await;
-            if with_bond {
-                // Not before its bonds are decided.
-                assert_eq!(status(&ctx, id).await, OPEN);
-                bonds_pass(&ctx, ring.window_ends_at()).await;
-                let states = bond_states(&ctx, id, &parties, &ring).await;
-                assert_eq!(states, [liquidity_bond::RELEASED; 2]);
+            // This instance stops right after storing the last confirmation.
+            let opener = b.identity.public_key().to_hex();
+            assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
+            assert_eq!(status(&ctx, id).await, OPEN);
+
+            match recovery {
+                Recovery::Retry => {
+                    report(&ctx, id, a, Action::RingEdgeVerified, edge(&ring, 2)).await;
+                }
+                Recovery::LateRetry => {
+                    ring_edge_verified_action_at(&ctx, late, &event, &|| end)
+                        .await
+                        .unwrap();
+                }
+                Recovery::Housekeeping => {
+                    pass_at(&ctx, end).await;
+                }
+                Recovery::BondPass => {
+                    bonds_pass(&ctx, end).await;
+                }
             }
             assert_eq!(status(&ctx, id).await, SUCCESS);
-            assert_eq!(outcomes_of(&ctx, &ring).await, ["opened"; 2]);
             for party in &parties {
                 assert!(closed_of(party).await.is_complete(&ring));
             }
+            let states = bond_states(&ctx, id, &parties, &ring).await;
+            assert_eq!(states, [liquidity_bond::RELEASED; 2]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ring_without_bonds_whose_last_confirmation_was_only_stored_ends_as_a_success() {
+        let ctx = ctx().await;
+        let parties = [Party::new(), Party::new()];
+        let (id, ring) = opened(&ctx, &parties).await;
+        for (party, n) in parties.iter().zip(1..) {
+            report(&ctx, id, party, Action::RingEdgeOpened, edge(&ring, n)).await;
+        }
+        // This instance stops right after storing the last confirmation, and nobody sends one
+        // again before the window ends.
+        for party in &parties {
+            let opener = party.identity.public_key().to_hex();
+            assert!(confirm(ctx.pool(), id, &opener).await.unwrap());
+        }
+        let end = ring.window_ends_at();
+        pass_at(&ctx, end - 1).await;
+        assert_eq!(status(&ctx, id).await, OPEN);
+        // It is not `partial`, whoever asks for that.
+        let from = [OPEN, COMMITTING];
+        assert!(!close(ctx.pool(), id, &from, PARTIAL, end).await.unwrap());
+        pass_at(&ctx, end).await;
+        assert_eq!(status(&ctx, id).await, SUCCESS);
+        assert_eq!(outcomes_of(&ctx, &ring).await, ["opened"; 2]);
+        for party in &parties {
+            assert!(closed_of(party).await.is_complete(&ring));
         }
     }
 
