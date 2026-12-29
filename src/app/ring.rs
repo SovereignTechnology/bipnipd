@@ -1281,9 +1281,9 @@ async fn ring_bond_claim_action(
     liquidity_bond::claim(pool, RING, id, &sender, &claim.invoice, now()).await
 }
 
-/// A member reports the channel it opened to the next member. Recorded once, as a claim, and
-/// passed on to that member, whose node is the judge of it. The same report sent again is
-/// answered, and changes nothing ([`report_again`]).
+/// A member reports the channel it opened to the next member. Recorded once, as a claim, while
+/// the ring is open, and passed on to that member, whose node is the judge of it. The same report
+/// sent again is answered, and changes nothing ([`report_again`]).
 async fn ring_edge_opened_action(
     ctx: &AppContext,
     msg: Message,
@@ -1317,7 +1317,9 @@ async fn ring_edge_opened_action(
     }
     let recorded = sqlx::query(
         "UPDATE ring_members SET edge_txid = ?, edge_index = ? \
-         WHERE ring_offer_id = ? AND identity = ? AND edge_txid IS NULL",
+         WHERE ring_offer_id = ? AND identity = ? AND edge_txid IS NULL \
+         AND EXISTS (SELECT 1 FROM ring_offers r WHERE r.id = ring_members.ring_offer_id \
+         AND r.status = 'open')",
     )
     .bind(&edge.funding_txid)
     .bind(i64::from(edge.output_index))
@@ -3964,6 +3966,46 @@ mod tests {
         };
         tokio::join!(step, writer);
         opened
+    }
+
+    /// A ring may end between the look at it and the write of a member's report, which is then
+    /// neither stored nor passed on.
+    #[tokio::test]
+    async fn a_report_does_not_come_in_after_the_end_of_its_ring() {
+        let ctx = ctx().await;
+        let reported = async |id: Uuid| -> i64 {
+            sqlx::query("SELECT COUNT(edge_txid) AS n FROM ring_members WHERE ring_offer_id = ?")
+                .bind(id.to_string())
+                .fetch_one(ctx.pool())
+                .await
+                .unwrap()
+                .get("n")
+        };
+        let mut before = Vec::new();
+        for turns in 0..12 {
+            let parties = [Party::new(), Party::new()];
+            let (id, ring) = opened(&ctx, &parties).await;
+            let what = Some(edge(&ring, turns + 1));
+            let report = parties[0].send(&ctx, Some(id), Action::RingEdgeOpened, what);
+            // It ends the ring after `turns` turns on the database.
+            let end = async {
+                for _ in 0..turns {
+                    assert_eq!(status(&ctx, id).await, OPEN);
+                }
+                sqlx::query("UPDATE ring_offers SET status = ? WHERE id = ?")
+                    .bind(PARTIAL)
+                    .bind(id.to_string())
+                    .execute(ctx.pool())
+                    .await
+                    .unwrap();
+                reported(id).await
+            };
+            let (told, by_the_end) = tokio::join!(report, end);
+            assert_eq!(reported(id).await, by_the_end, "after {turns} turns");
+            assert_eq!(told.is_ok(), by_the_end == 1, "after {turns} turns");
+            before.push(by_the_end);
+        }
+        assert!(before.contains(&0) && before.contains(&1), "{before:?}");
     }
 
     /// Another writer may keep the database for seconds, also between the last look at the clock
