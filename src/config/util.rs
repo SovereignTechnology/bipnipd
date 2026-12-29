@@ -2247,7 +2247,7 @@ mod init_configuration_file_tests {
         let text = "\
             'one.part' = { size = 1, 'x.y' = 2 }\n\
             many = [\n\
-            \x20 { size = 3 },\n\
+            \x20 { size = 3, elsewhere = 9 },\n\
             \x20 { size = 4, \"\\u0066ar\" = 5 },\n\
             ]\n\
             here.and.there = 6\n\
@@ -2270,6 +2270,8 @@ mod init_configuration_file_tests {
             places,
             [
                 "settings.toml line 1, column 26",
+                // Only a section of that name is read elsewhere, not a key in another one.
+                "settings.toml line 3, column 15",
                 "settings.toml line 4, column 15",
                 "settings.toml line 6, column 1",
                 "settings.toml line 7, column 2",
