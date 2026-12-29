@@ -76,7 +76,9 @@ use mostro_core::ring_order::{RingOrder, RingOrderStatus};
 use nostr_sdk::prelude::{Event, FinalizeEvent, Keys, PublicKey, Timestamp};
 use rand::seq::SliceRandom;
 use sqlx::{Row, SqliteExecutor, SqlitePool};
+use std::collections::hash_map::{Entry, HashMap};
 use std::future::Future;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use uuid::Uuid;
 
 /// Most rings one identity may have open for slots at a time.
@@ -87,6 +89,10 @@ const MAX_OFFER_LIFETIME_SECS: u64 = 30 * 24 * 3600;
 /// of its window is not over by then. They are asked for every ten seconds, so a minute covers a
 /// few passes that failed.
 const BONDS_SEEN_LATE_SECS: u64 = 60;
+/// Shortest time between two repeats of one channel report that go on to the next member. An agent
+/// that hears nothing repeats it after five minutes; one that repeats it all the time would
+/// otherwise make this instance flood the other member.
+const REPORT_AGAIN_SECS: u64 = 60;
 /// Most order events one housekeeping pass brings up to date.
 const MAX_ORDER_EVENTS_PER_PASS: i64 = 100;
 
@@ -1312,9 +1318,32 @@ async fn ring_edge_opened_action(
     .await
 }
 
+/// When a repeated channel report last went on, by ring and reporting member. In memory only: after a
+/// restart one more goes out.
+#[derive(Default)]
+struct PassedOn(Mutex<HashMap<(Uuid, String), u64>>);
+
+static PASSED_ON: LazyLock<PassedOn> = LazyLock::new(PassedOn::default);
+
+impl PassedOn {
+    /// True when `member`'s repeat may go on at `now`, which is then noted.
+    fn may_go(&self, ring: Uuid, member: &str, now: u64) -> bool {
+        let mut passed = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        passed.retain(|_, at| now < at.saturating_add(REPORT_AGAIN_SECS));
+        match passed.entry((ring, member.to_string())) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(place) => {
+                place.insert(now);
+                true
+            }
+        }
+    }
+}
+
 /// Answers the channel report a member already made. It sends it again until it hears that the
 /// next member confirmed the channel, so one of three messages did not arrive: the report
-/// itself, which that member then never confirms; its confirmation; or the closing report.
+/// itself, which that member then never confirms; its confirmation; or the closing report. The
+/// report goes on again once in [`REPORT_AGAIN_SECS`], and other repeats of it are dropped.
 async fn report_again(
     pool: &SqlitePool,
     id: Uuid,
@@ -1327,8 +1356,10 @@ async fn report_again(
     }
     let (to, action) = if seated.member().edge_verified {
         (seated.member(), Action::RingEdgeVerified)
-    } else {
+    } else if PASSED_ON.may_go(id, &seated.member().identity, now) {
         (seated.next(), Action::RingEdgeOpened)
+    } else {
+        return Ok(());
     };
     tell(&to.trade_pubkey, None, id, action, Some(report.clone())).await
 }
@@ -2774,9 +2805,11 @@ mod tests {
         );
         let what = edge(&ring, 1);
 
-        // Not confirmed yet: the next member may not have heard of the channel.
-        report(&ctx, id, opener, Action::RingEdgeOpened, what.clone()).await;
-        report(&ctx, id, opener, Action::RingEdgeOpened, what.clone()).await;
+        // Not confirmed yet: the next member may not have heard of the channel. It is told again,
+        // but not each time the opener repeats itself.
+        for _ in 0..5 {
+            report(&ctx, id, opener, Action::RingEdgeOpened, what.clone()).await;
+        }
         let heard = receiver.got(Action::RingEdgeOpened).await;
         assert_eq!(heard, vec![what.clone(); 2]);
         assert_eq!(opener.count(Action::RingEdgeVerified).await, 0);
@@ -2814,6 +2847,25 @@ mod tests {
             assert_eq!(refused(late), CantDoReason::NotAllowedByStatus);
         }
         assert_eq!(third.count(Action::RingClosed).await, 1);
+    }
+
+    #[test]
+    fn one_repeat_of_a_channel_report_goes_on_in_a_minute() {
+        let passed = PassedOn::default();
+        let (ring, other) = (Uuid::new_v4(), Uuid::new_v4());
+        let later = |secs: u64| 1_000 + secs;
+        assert!(passed.may_go(ring, "a", later(0)));
+        assert!(!passed.may_go(ring, "a", later(0)));
+        assert!(!passed.may_go(ring, "a", later(REPORT_AGAIN_SECS - 1)));
+        // Each member of each ring has its own minute.
+        assert!(passed.may_go(ring, "b", later(1)));
+        assert!(passed.may_go(other, "a", later(1)));
+        // It counts from the repeat that went on, not from those that were dropped.
+        assert!(passed.may_go(ring, "a", later(REPORT_AGAIN_SECS)));
+        assert!(!passed.may_go(ring, "a", later(2 * REPORT_AGAIN_SECS - 1)));
+        // Nothing older is kept.
+        assert!(passed.may_go(ring, "c", later(10 * REPORT_AGAIN_SECS)));
+        assert_eq!(passed.0.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
