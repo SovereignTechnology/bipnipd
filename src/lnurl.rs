@@ -9,8 +9,12 @@
 //! - pins the request to a checked [`SocketAddr`] (no DNS rebinding) and
 //!   disables redirects and system proxies (a proxy would resolve the host
 //!   itself and bypass the pin)
-//! - bounds connect and request duration so a hanging host cannot stall the
-//!   serial message loop for long
+//! - bounds connect and request duration, so a hanging host ends in an error
+//!
+//! Message handlers make no fetch: the message loop is serial and waits for
+//! nothing outside the node that it can do without. They call
+//! [`check_address_offline`]; the address is resolved when it is paid, in the
+//! payout's own task.
 //!
 //! Callers (`ln_exists`, `resolv_ln_address`) map LNURL-level `ERROR` / missing
 //! `payRequest` / empty `pr` to `Err` rather than soft empty success.
@@ -20,16 +24,18 @@ use mostro_core::prelude::*;
 use reqwest::redirect::Policy;
 use reqwest::{Client, Url};
 use serde_json::Value;
-use std::net::{IpAddr, SocketAddr};
+use std::io;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tracing::{error, warn};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Cap on a single LNURL HTTP round-trip (connect + response).
-/// Kept short so a silent/hanging host cannot stall the serial message
-/// loop for long (DoS bound, not elimination).
+/// Cap on a single LNURL HTTP round-trip (connect + response), so a silent
+/// host cannot hold up a payout attempt, and the retry pass it may be part of,
+/// for long.
 const LNURL_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Cap on establishing the TCP/TLS connection alone, so an unroutable or
@@ -37,9 +43,16 @@ const LNURL_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const LNURL_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Cap on DNS resolution before the HTTP client starts. Without this,
-/// a hanging resolver (slow/malicious NS) can stall the serial message
-/// loop longer than the HTTP timeouts below.
+/// a hanging resolver (slow/malicious NS) can hold up a payout attempt
+/// longer than the HTTP timeouts above.
 const LNURL_DNS_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// bipnip: how many host lookups may run at once. A lookup is a blocking
+/// thread that goes on after [`LNURL_DNS_TIMEOUT`] gave up on it, and connecting
+/// to LND needs threads of the same pool (tokio's default is 512) to read its
+/// certificate and macaroon. Honest lookups take milliseconds, so this is far
+/// more than payouts need.
+static LNURL_LOOKUP_SLOTS: Semaphore = Semaphore::const_new(32);
 
 /// Cap on a single LNURL response body, in bytes. The timeouts above bound
 /// how long a buyer-chosen server may talk, not how much it may send: 4 s at
@@ -48,6 +61,11 @@ const LNURL_DNS_TIMEOUT: Duration = Duration::from_secs(2);
 /// thumbnail in `metadata` (LUD-06 allows up to ~133 KiB, which this cap would
 /// refuse). Mostro never reads `metadata`, so such a server is not supported.
 const MAX_LNURL_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// For tests of code that must not wait for a host: less than a silent one is
+/// given ([`LNURL_REQUEST_TIMEOUT`]), with room for a busy machine.
+#[cfg(test)]
+pub(crate) const LESS_THAN_A_SILENT_HOST_GETS: Duration = Duration::from_secs(3);
 
 #[cfg(test)]
 static ALLOW_PRIVATE_LNURL_HOSTS: AtomicBool = AtomicBool::new(false);
@@ -207,12 +225,12 @@ fn lnurl_scheme_allowed(url: &Url) -> bool {
     }
 }
 
-/// Resolve `url`'s host and reject non-public destinations before any GET.
+/// The part of the host policy that needs no network: scheme, userinfo, host
+/// and port present, no forbidden IP literal.
 ///
-/// DNS lookup is bounded by [`LNURL_DNS_TIMEOUT`]. Returns one checked
-/// [`SocketAddr`] suitable for reqwest's `.resolve` pin so the subsequent
-/// request cannot be steered to a different IP via DNS rebinding.
-async fn assert_url_host_safe(url: &Url) -> Result<SocketAddr, MostroError> {
+/// `Some` is the checked address of an IP literal; `None` means the host is a
+/// name that still has to be looked up.
+fn check_url_offline(url: &Url) -> Result<Option<SocketAddr>, MostroError> {
     if !lnurl_scheme_allowed(url) {
         warn!("LNURL refused: clearnet URLs must use https");
         return Err(MostroInternalErr(ServiceError::LnAddressParseError));
@@ -233,15 +251,59 @@ async fn assert_url_host_safe(url: &Url) -> Result<SocketAddr, MostroError> {
             warn!("LNURL refused forbidden IP literal destination");
             return Err(MostroInternalErr(ServiceError::LnAddressParseError));
         }
-        return Ok(SocketAddr::new(ip, port));
+        return Ok(Some(SocketAddr::new(ip, port)));
     }
+    Ok(None)
+}
 
-    let addrs: Vec<SocketAddr> =
-        tokio::time::timeout(LNURL_DNS_TIMEOUT, tokio::net::lookup_host((host, port)))
-            .await
-            .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))?
-            .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))?
-            .collect();
+/// bipnip: run the blocking `resolve` in one of `slots`, bounded by
+/// [`LNURL_DNS_TIMEOUT`].
+///
+/// The slot is freed when the lookup itself ends, not when the caller stops
+/// waiting, so lookups that hang cannot pile up threads. Waiting for a slot is
+/// not timed and never an error here: a buyer payout would book it as a failed
+/// payment, although nobody was asked. (The dev fee job has a limit of its own
+/// around the whole resolution; there it costs one later retry.)
+async fn lookup_in_slot(
+    slots: &'static Semaphore,
+    resolve: impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+) -> Result<Vec<SocketAddr>, MostroError> {
+    let slot = slots
+        .acquire()
+        .await
+        .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))?;
+    let lookup = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        resolve()
+    });
+    tokio::time::timeout(LNURL_DNS_TIMEOUT, lookup)
+        .await
+        .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))?
+        .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))?
+        .map_err(|_| MostroInternalErr(ServiceError::NoAPIResponse))
+}
+
+/// Resolve `url`'s host and reject non-public destinations before any GET.
+///
+/// DNS lookup is bounded by [`LNURL_DNS_TIMEOUT`]. Returns one checked
+/// [`SocketAddr`] suitable for reqwest's `.resolve` pin so the subsequent
+/// request cannot be steered to a different IP via DNS rebinding.
+async fn assert_url_host_safe(url: &Url) -> Result<SocketAddr, MostroError> {
+    if let Some(addr) = check_url_offline(url)? {
+        return Ok(addr);
+    }
+    let host = url
+        .host_str()
+        .ok_or(MostroInternalErr(ServiceError::LnAddressParseError))?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or(MostroInternalErr(ServiceError::LnAddressParseError))?;
+
+    let addrs = lookup_in_slot(&LNURL_LOOKUP_SLOTS, move || {
+        Ok((host.as_str(), port).to_socket_addrs()?.collect())
+    })
+    .await?;
     if addrs.is_empty() {
         return Err(MostroInternalErr(ServiceError::NoAPIResponse));
     }
@@ -351,11 +413,44 @@ async fn extract_lnurl(address: &str) -> Result<Url, MostroError> {
     Ok(parsed)
 }
 
+/// bipnip: check a submitted Lightning Address or LNURL without asking anyone.
+///
+/// This is what message handlers call, so it must never make a request or look
+/// up a name (see the module docs). Passing it does not mean that the address
+/// exists: that shows when it is paid, and the buyer is then asked for another
+/// invoice.
+///
+/// Besides the host policy it refuses hosts that the payout can never reach, so
+/// the buyer hears about a typo such as `alice@walletofsatoshi` at once: `.onion`
+/// names (there is no Tor proxy) and hosts without a dot. The latter are names
+/// that resolve to private addresses at best, and IPv6 literals, which are
+/// looked up as a name, and that fails.
+///
+/// # Errors
+///
+/// * `LnAddressParseError` — malformed, or refused by the rules above
+// Drop-when: upstream Mostro resolves addresses only when it pays them
+pub async fn check_address_offline(address: &str) -> Result<(), MostroError> {
+    // `async` like its caller, but nothing in here waits.
+    let url = extract_lnurl(address).await?;
+    check_url_offline(&url)?;
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let unreachable = host.ends_with(".onion") || !host.contains('.');
+    if unreachable && !private_hosts_allowed() {
+        return Err(MostroInternalErr(ServiceError::LnAddressParseError));
+    }
+    Ok(())
+}
+
 /// Probe whether a Lightning Address or LNURL-pay endpoint advertises
 /// `tag: payRequest`.
 ///
+/// bipnip: not for message handlers; those use [`check_address_offline`]. Kept,
+/// with its tests, so that this file stays close to upstream's.
+///
 /// Uses [`lnurl_get`] (host policy, DNS pin, timeouts, no redirects). Does not
 /// request an invoice — only the LNURL-pay metadata document.
+#[cfg_attr(not(test), allow(dead_code))]
 pub async fn ln_exists(address: &str) -> Result<(), MostroError> {
     let url = extract_lnurl(address).await?;
     let res = lnurl_get(url).await?;
@@ -505,6 +600,7 @@ pub async fn resolv_ln_address(
 mod tests {
     use super::*;
     use axum::{http::StatusCode, routing::get, Json, Router};
+    use futures::FutureExt;
     use serde_json::json;
     use std::net::{Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
@@ -647,6 +743,289 @@ mod tests {
         .encode();
         assert!(matches!(
             ln_exists(&encoded).await,
+            Err(MostroInternalErr(ServiceError::LnAddressParseError))
+        ));
+    }
+
+    /// Every one of `urls`, submitted as a bech32 LNURL, must be refused by
+    /// [`check_address_offline`] under the production host policy.
+    async fn assert_refused_offline(urls: &[&str]) {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
+        for url in urls {
+            let lnurl = LnUrl {
+                url: url.to_string(),
+            }
+            .encode();
+            let result = check_address_offline(&lnurl).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(MostroInternalErr(ServiceError::LnAddressParseError))
+                ),
+                "{url} must be refused: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_clearnet_http() {
+        // Public hosts, so that only the scheme can refuse them.
+        assert_refused_offline(&[
+            "http://example.com/.well-known/lnurlp/alice",
+            "http://example.com./.well-known/lnurlp/alice",
+            "http://8.8.8.8/.well-known/lnurlp/alice",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_forbidden_ip_literals() {
+        assert_refused_offline(&[
+            "https://10.0.0.1/cb",
+            "https://10.0.0.1./cb",
+            "https://169.254.169.254/latest/meta-data",
+            "https://169.254.169.254./latest/meta-data",
+            "https://100.64.0.1/cb",
+            "https://100.64.0.1./cb",
+            "https://127.0.0.1/cb",
+            "https://127.0.0.1./cb",
+            "https://127.0.0.1:8443/cb",
+            // Other spellings of 127.0.0.1.
+            "https://2130706433/cb",
+            "https://0x7f.1/cb",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_userinfo() {
+        assert_refused_offline(&[
+            "https://user@example.com/cb",
+            "https://user:pass@example.com/cb",
+            "https://:pass@example.com/cb",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_onion_hosts() {
+        assert_refused_offline(&[
+            "http://abcdefghijklmnop.onion/cb",
+            "http://abcdefghijklmnop.onion./cb",
+            "https://abcdefghijklmnop.onion/cb",
+            "https://ABCDEFGHIJKLMNOP.ONION./cb",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_ipv6_literals() {
+        assert_refused_offline(&[
+            "https://[::1]/cb",
+            "https://[::ffff:127.0.0.1]/cb",
+            // Public, but the payout looks the literal up as a name and fails.
+            "https://[2606:4700:4700::1111]/cb",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_hosts_without_a_dot() {
+        assert_refused_offline(&[
+            "https://walletofsatoshi/.well-known/lnurlp/alice",
+            "https://walletofsatoshi./.well-known/lnurlp/alice",
+            "https://localhost/cb",
+            "https://localhost./cb",
+        ])
+        .await;
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_refuses_malformed_addresses() {
+        assert_refused_offline(&[
+            "ftp://example.com/cb",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "example.com/cb",
+        ])
+        .await;
+        for address in ["lnurl1notvalidbech32", "no-at-sign-here", ""] {
+            let result = check_address_offline(address).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(MostroInternalErr(ServiceError::LnAddressParseError))
+                ),
+                "{address:?} must be refused: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn check_address_offline_accepts_public_https_hosts() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
+        for url in [
+            "https://example.com/.well-known/lnurlp/alice",
+            "https://example.com./.well-known/lnurlp/alice",
+            "https://example.com:8443/cb?id=abc",
+            "https://8.8.8.8/.well-known/lnurlp/alice",
+            // Only a final `.onion` label means Tor.
+            "https://onion.example.com/cb",
+            "https://example.onion.evil.com/cb",
+        ] {
+            let lnurl = LnUrl {
+                url: url.to_string(),
+            }
+            .encode();
+            let result = check_address_offline(&lnurl).await;
+            assert!(result.is_ok(), "{url} must be accepted: {result:?}");
+        }
+    }
+
+    /// Fails if anyone connected to `listener` before this call: connections
+    /// are accepted in the order they were made, so the first one is then not
+    /// the one made here.
+    async fn assert_never_contacted(listener: &TcpListener) {
+        let ours = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_, first_peer) = listener.accept().await.unwrap();
+        assert_eq!(
+            first_peer,
+            ours.local_addr().unwrap(),
+            "the host must not be contacted"
+        );
+    }
+
+    /// Message handlers wait for this check, and the host here takes the
+    /// connection and never answers. One poll has to be enough: a check that
+    /// waits for anything is not offline.
+    #[tokio::test]
+    async fn check_address_offline_never_contacts_the_host() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard::enable();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lnurl = lnurl_for(listener.local_addr().unwrap(), "/.well-known/lnurlp/alice");
+
+        let result = check_address_offline(&lnurl).now_or_never();
+        assert!(
+            matches!(result, Some(Ok(()))),
+            "an allowed host must be accepted at once: {result:?}"
+        );
+        assert_never_contacted(&listener).await;
+    }
+
+    /// `.invalid` never resolves (RFC 6761), so accepting such a host shows
+    /// that its name was not looked up.
+    #[tokio::test]
+    async fn check_address_offline_never_looks_up_the_host() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
+        let lnurl = LnUrl {
+            url: "https://pay.invalid/.well-known/lnurlp/alice".to_string(),
+        }
+        .encode();
+
+        let result = check_address_offline(&lnurl).now_or_never();
+        assert!(
+            matches!(result, Some(Ok(()))),
+            "a well-formed host must be accepted at once: {result:?}"
+        );
+    }
+
+    /// A lookup that hangs costs its caller [`LNURL_DNS_TIMEOUT`] but keeps
+    /// its slot, which stands for a blocking thread, until it really ends.
+    /// Whoever needs the slot meanwhile waits, without an error, and then
+    /// gets their answer.
+    ///
+    /// The clock is paused and moves only where the test advances it: tokio
+    /// does not advance it by itself while a blocking task runs.
+    #[tokio::test(start_paused = true)]
+    async fn a_hanging_lookup_times_out_but_keeps_its_slot_until_it_ends() {
+        static ONE_SLOT: Semaphore = Semaphore::const_new(1);
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        // Dropped when an assertion fails, which ends the blocked thread too.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+
+        let mut hanging = Box::pin(lookup_in_slot(&ONE_SLOT, move || {
+            let _ = started.send(());
+            let _ = released.recv();
+            Ok(Vec::new())
+        }));
+        assert!((&mut hanging).now_or_never().is_none());
+        has_started.await.expect("the lookup must run");
+
+        tokio::time::advance(LNURL_DNS_TIMEOUT / 2).await;
+        assert!(
+            (&mut hanging).now_or_never().is_none(),
+            "the lookup must get all of its time"
+        );
+        tokio::time::advance(LNURL_DNS_TIMEOUT).await;
+        let timed_out = (&mut hanging).now_or_never();
+        assert!(
+            matches!(
+                timed_out,
+                Some(Err(MostroInternalErr(ServiceError::NoAPIResponse)))
+            ),
+            "the caller must stop waiting after the timeout: {timed_out:?}"
+        );
+        drop(hanging);
+        assert_eq!(
+            ONE_SLOT.available_permits(),
+            0,
+            "the lookup still runs, so its slot must stay taken"
+        );
+
+        let mut waiting = Box::pin(lookup_in_slot(&ONE_SLOT, move || Ok(vec![addr])));
+        assert!((&mut waiting).now_or_never().is_none());
+        tokio::time::advance(LNURL_DNS_TIMEOUT * 5).await;
+        let still_waiting = (&mut waiting).now_or_never();
+        assert!(
+            still_waiting.is_none(),
+            "waiting for a slot must not end in an error: {still_waiting:?}"
+        );
+
+        release.send(()).expect("the first lookup must still run");
+        // The clock advances again once nothing runs, so this ends the test
+        // at once if the slot never comes back.
+        let result = tokio::time::timeout(Duration::from_secs(60), waiting)
+            .await
+            .expect("the slot must be free when the first lookup ends");
+        assert_eq!(result.expect("the second lookup must succeed"), vec![addr]);
+        assert_eq!(ONE_SLOT.available_permits(), 1);
+    }
+
+    /// The payout path takes one of the 32 shared slots for its lookup.
+    #[tokio::test]
+    async fn assert_url_host_safe_looks_names_up_in_a_shared_slot() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
+        let url = Url::parse("https://localhost/cb").unwrap();
+
+        // Other tests may look names up meanwhile; they only wait a moment.
+        let every_slot = LNURL_LOOKUP_SLOTS.acquire_many(32).await.unwrap();
+        assert_eq!(LNURL_LOOKUP_SLOTS.available_permits(), 0);
+        let mut lookup = Box::pin(assert_url_host_safe(&url));
+        assert!((&mut lookup).now_or_never().is_none());
+        // Freed slots go to those who wait for one before they count as free.
+        drop(every_slot);
+        assert!(
+            LNURL_LOOKUP_SLOTS.available_permits() < 32,
+            "the lookup must have waited for a slot"
+        );
+        assert!(matches!(
+            lookup.await,
             Err(MostroInternalErr(ServiceError::LnAddressParseError))
         ));
     }
@@ -975,6 +1354,34 @@ mod tests {
             0,
             "daemon must not contact the loopback LNURL host"
         );
+    }
+
+    /// The payout still refuses a public-looking name that resolves to a
+    /// private address: the offline check cannot see that. `localhost` comes
+    /// from the hosts file, so no DNS server is asked.
+    #[tokio::test]
+    async fn resolv_ln_address_refuses_a_name_that_resolves_to_loopback() {
+        let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = AllowPrivateLnurlHostsGuard {
+            previous: ALLOW_PRIVATE_LNURL_HOSTS.swap(false, Ordering::SeqCst),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let lnurl_string = LnUrl {
+            url: format!("https://localhost:{port}/.well-known/lnurlp/alice"),
+        }
+        .encode();
+
+        let result = resolv_ln_address(&lnurl_string, 100, None).await;
+        // A failed lookup or connection would be `NoAPIResponse` instead.
+        assert!(
+            matches!(
+                result,
+                Err(MostroInternalErr(ServiceError::LnAddressParseError))
+            ),
+            "a name for a loopback address must be refused by the IP policy: {result:?}"
+        );
+        assert_never_contacted(&listener).await;
     }
 
     #[tokio::test]

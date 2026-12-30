@@ -13,7 +13,7 @@ use std::str::FromStr;
 use std::time::Duration;
 use tracing::error;
 
-use super::release::do_payment;
+use super::release::spawn_payment;
 
 /// How long the solver's settle waits for LND. The scheduler may take an earlier
 /// release forward [`crate::scheduler::UNMARKED_CLAIM_GRACE_SECS`] after the ruling
@@ -187,7 +187,7 @@ async fn admin_settle_action_with_settle(
         .await
         .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))?;
 
-    // Persist the status change to DB before calling do_payment (same reason as
+    // Persist the status change to DB before calling spawn_payment (same reason as
     // release_action). `?` stays: without this write `claim_order_payout` cannot
     // claim (it requires `settled-hold-invoice`), so carrying on would not pay
     // the buyer anyway.
@@ -320,7 +320,7 @@ async fn admin_settle_action_with_settle(
         );
     }
 
-    let _ = do_payment(ctx, order_updated, request_id).await;
+    spawn_payment(ctx, order_updated, request_id);
 
     Ok(())
 }
@@ -330,6 +330,7 @@ mod handler_tests {
     use super::*;
     use crate::app::bond::{Bond, BondRole, BondState};
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+    use crate::app::release::test_utils::{wait_for, wait_for_attempt_to_end, MuteHost};
     use crate::lightning::LndConnector;
     use sqlx::SqlitePool;
     use std::sync::Arc;
@@ -730,6 +731,12 @@ mod handler_tests {
             .await;
 
             assert!(result.is_ok(), "post-settle failure aborted: {result:?}");
+            // The payout runs in its own task, so its failure shows a little later.
+            wait_for("the payout's failure to be recorded", async || {
+                let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+                stored.failed_payment && stored.payment_attempts == 1
+            })
+            .await;
             let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
             assert_eq!(stored.status, Status::SettledHoldInvoice.to_string());
             assert!(stored.failed_payment, "payout bookkeeping must be reached");
@@ -771,6 +778,63 @@ mod handler_tests {
                 "hold_settled_at must be written at settle time: {settled_at:?}"
             );
         }
+    }
+
+    /// The ruling runs on the serial message loop, so it must not wait for the
+    /// host in the buyer's LNURL. Nor may a
+    /// crash while it is being asked lose the payout.
+    #[tokio::test]
+    async fn admin_settle_does_not_wait_for_a_silent_payout_host() {
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let mut ln = dead_lnd().await;
+        let admin = Keys::generate();
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let host = MuteHost::silent().await;
+        let mut order = dispute_order(seller, buyer);
+        order.seller_dispute = true;
+        order.buyer_invoice = Some(host.lnurl.clone());
+        let order = order.create(ctx.pool()).await.unwrap();
+        assign_solver(ctx.pool(), order.id, &admin.public_key()).await;
+
+        let settled = tokio::time::timeout(
+            crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+            admin_settle_action_with_settle(
+                &ctx,
+                settle_msg(order.id),
+                &admin_event(admin.public_key()),
+                &admin,
+                &mut ln,
+                async |_, _, _| Ok(()),
+            ),
+        )
+        .await;
+
+        // Back while the host is still being asked, with the order already
+        // where the stranded-payout re-drive looks for it.
+        assert!(
+            matches!(settled, Ok(Ok(()))),
+            "the handler must not wait for the payout: {settled:?}"
+        );
+        host.wait_until_asked(1).await;
+        let left_by_a_crash = crate::db::find_stranded_settled_unpaid(ctx.pool(), -1)
+            .await
+            .unwrap();
+        assert!(left_by_a_crash.iter().any(|o| o.id == order.id));
+
+        // The payout does go on, and its failure is booked and reported once.
+        host.hang_up();
+        wait_for_attempt_to_end(order.id).await;
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert!(stored.failed_payment);
+        assert_eq!(stored.payment_attempts, 1);
+        let mut told = queued_actions_for(buyer).await;
+        told.retain(|action| *action == Action::PaymentFailed);
+        assert_eq!(told.len(), 1);
+        assert_eq!(host.asked(), 1);
     }
 
     /// A sell range whose maker (the seller) and taker both have a bond locked.

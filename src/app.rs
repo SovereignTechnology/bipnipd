@@ -29,6 +29,7 @@ pub mod liquidity_vet; // bipnip: checks on the nodes in liquidity orders
 pub mod order; // Order creation and management
 pub mod orders; // Orders action
 pub mod payer; // Payer declaration + payment-account history (anti-triangulation)
+pub mod payout_attempt; // bipnip: one payout attempt per order at a time
 pub mod rate_user; // User reputation system
 pub mod release; // Release of held funds
 pub mod reputation; // Reputation portability: import and export of attestations
@@ -1006,6 +1007,42 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// A Lightning address host that lets clients connect (the kernel completes
+    /// the handshake), never answers them and counts them. Shared by the handler tests of `order`, `take_sell`,
+    /// `add_invoice` and `bond::payout`. Reaching it needs
+    /// `AllowPrivateLnurlHostsGuard`, or it is refused as a loopback host.
+    pub(crate) struct SilentHost(std::net::TcpListener);
+
+    impl SilentHost {
+        pub(crate) fn start() -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener.set_nonblocking(true).expect("non-blocking accept");
+            Self(listener)
+        }
+
+        /// An LNURL on this host, as a user would send it.
+        pub(crate) fn lnurl(&self) -> String {
+            let addr = self.0.local_addr().expect("local address");
+            ::lnurl::lnurl::LnUrl {
+                url: format!("http://{addr}/.well-known/lnurlp/silent"),
+            }
+            .encode()
+        }
+
+        /// How many clients have connected since the last call, whether or not
+        /// they gave up meanwhile.
+        pub(crate) fn connections(&self) -> usize {
+            let mut count = 0;
+            loop {
+                match self.0.accept() {
+                    Ok(_) => count += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return count,
+                    Err(e) => panic!("accept: {e}"),
+                }
+            }
+        }
     }
 
     // Helper function to create an UnwrappedMessage for testing. Identity and
@@ -2682,7 +2719,7 @@ mod tests {
 
         /// Offline `LndConnector`: connecting is lazy, so nothing touches the
         /// network until a lookup, which then fails at once.
-        async fn offline_ln_client() -> LndConnector {
+        pub(super) async fn offline_ln_client() -> LndConnector {
             let dir = std::env::temp_dir().join(format!("mostro-orderinfo-{}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("create temp dir");
             let cert = dir.join("tls.cert");
@@ -2850,6 +2887,173 @@ mod tests {
                 Some("https://mint.example")
             );
             assert_eq!(snapshots[0].hold_invoice, None);
+        }
+    }
+
+    /// The event loop handles one message at a time, so a handler must not wait
+    /// for a host named in the message.
+    mod serial_loop_tests {
+        use super::*;
+        use crate::app::context::test_utils::{test_settings, TestContextBuilder};
+        use crate::app::user_info::queued_replies_for;
+        use crate::lnurl::AllowPrivateLnurlHostsGuard;
+        use mostro_core::order::{Kind as OrderKind, SmallOrder};
+        use mostro_core::prelude::{MessageKind, Payload};
+        use mostro_core::transport::{wrap_message_nip44, WrapOptions};
+        use nostr_sdk::local_relay::MockRelay;
+        use std::time::{Duration, Instant};
+
+        /// Give up on something that must happen, but not within a set time.
+        const SETUP_DEADLINE: Duration = Duration::from_secs(5);
+
+        async fn connected(client: Client, relay: &MockRelay) -> Client {
+            client.add_relay(relay.url().await).await.unwrap();
+            client.connect().and_wait(SETUP_DEADLINE).await;
+            client
+        }
+
+        /// A signed kind-14 event with an identity proof, as reputation-mode
+        /// clients send it.
+        fn event_to(mostro: &Keys, identity: &Keys, trade: &Keys, message: &Message) -> Event {
+            wrap_message_nip44(
+                message,
+                identity,
+                trade,
+                mostro.public_key(),
+                WrapOptions::default(),
+            )
+            .expect("wrap kind-14 event")
+        }
+
+        /// The real [`run`], fed by a relay: one sender's new order names a
+        /// Lightning address host that never answers, and the next sender's
+        /// request is still answered at once.
+        #[tokio::test]
+        async fn a_silent_lnurl_host_does_not_hold_up_other_senders() {
+            let _ = crate::config::MOSTRO_CONFIG.set(test_settings());
+            let _ = crate::config::NOSTR_CLIENT.set(Client::default());
+            let _lock = AllowPrivateLnurlHostsGuard::lock_policy().await;
+            let _guard = AllowPrivateLnurlHostsGuard::enable();
+            let silent = SilentHost::start();
+
+            let relay = MockRelay::run().await.expect("mock relay");
+            let mostro = create_test_keys();
+            let inbox = connected(crate::util::mostro_nostr_client_options().build(), &relay).await;
+            inbox
+                .subscribe(
+                    Filter::new()
+                        .pubkey(mostro.public_key())
+                        .kind(NostrKind::from(crate::config::constants::DM_EVENT_KIND)),
+                )
+                .await
+                .unwrap();
+            let ctx = TestContextBuilder::new()
+                .with_pool(create_migrated_ctx().await.pool_arc())
+                .with_settings(test_settings())
+                .with_nostr_client(inbox)
+                .with_keys(mostro.clone())
+                .build();
+            let mut ln_client = admin_order_info_tests::offline_ln_client().await;
+
+            let (first, first_trade) = (create_test_keys(), create_test_keys());
+            let order = SmallOrder {
+                kind: Some(OrderKind::Buy),
+                amount: 1_000,
+                fiat_code: "USD".to_string(),
+                fiat_amount: 100,
+                payment_method: "SEPA".to_string(),
+                buyer_invoice: Some(silent.lnurl()),
+                ..Default::default()
+            };
+            let new_order = Message::new_order(
+                None,
+                Some(1),
+                Some(1),
+                Action::NewOrder,
+                Some(Payload::Order(order)),
+            );
+            let (second, second_trade) = (create_test_keys(), create_test_keys());
+            let user_info = Message::Restore(MessageKind::new(
+                None,
+                Some(7),
+                None,
+                Action::UserInfo,
+                None,
+            ));
+
+            let senders = async {
+                let sender = connected(Client::default(), &relay).await;
+                sender
+                    .send_event(&event_to(&mostro, &first, &first_trade, &new_order))
+                    .await
+                    .expect("publish the order");
+                // Intake registers a first-time identity just before the
+                // handler runs, so this is when the loop takes the order up.
+                tokio::time::timeout(SETUP_DEADLINE, async {
+                    while is_user_present(ctx.pool(), first.public_key().to_string())
+                        .await
+                        .is_err()
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the loop takes the order up");
+
+                let taken_up = Instant::now();
+                tokio::time::timeout(crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS, async {
+                    sender
+                        .send_event(&event_to(&mostro, &second, &second_trade, &user_info))
+                        .await
+                        .expect("publish the request");
+                    while queued_replies_for(&second_trade.public_key())
+                        .await
+                        .is_empty()
+                    {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "one sender's silent host held the loop: no answer to the next one {:?} \
+                         after the loop took its order up",
+                        taken_up.elapsed()
+                    )
+                });
+            };
+            // `biased` polls the loop first, so it listens before anything is
+            // sent.
+            tokio::select! {
+                biased;
+                ended = run(ctx.clone(), &mut ln_client) => panic!("the loop ended: {ended:?}"),
+                () = senders => {}
+            }
+
+            assert_eq!(silent.connections(), 0, "the sender's host was contacted");
+            // The order was not refused for some other reason: it is in the
+            // book with its address.
+            let (stored,): (Option<String>,) =
+                sqlx::query_as("SELECT buyer_invoice FROM orders WHERE creator_pubkey = ?")
+                    .bind(first_trade.public_key().to_string())
+                    .fetch_one(ctx.pool())
+                    .await
+                    .expect("the order is stored");
+            assert_eq!(stored, Some(silent.lnurl()));
+
+            // Control: a request to this host does arrive there, is counted,
+            // and gets no answer.
+            let lnurl = silent.lnurl();
+            tokio::select! {
+                answer = crate::lnurl::ln_exists(&lnurl) => {
+                    panic!("the request must reach the host and wait there: {answer:?}")
+                }
+                () = async {
+                    while silent.connections() == 0 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
         }
     }
 

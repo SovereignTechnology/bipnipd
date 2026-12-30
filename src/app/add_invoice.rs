@@ -1,5 +1,6 @@
 use crate::app::cancel::CancelLightning;
 use crate::app::context::AppContext;
+use crate::app::payout_attempt::PayoutAttempt;
 use crate::util::{
     enqueue_order_msg, get_order, notify_taker_reputation, republish_winning_state_after_cas_miss,
     show_hold_invoice, update_order_event, validate_invoice, HoldInvoiceOrigin,
@@ -124,9 +125,9 @@ pub async fn add_invoice_action<L: CancelLightning + Send + ?Sized>(
     if order.get_buyer_pubkey().map_err(MostroInternalErr)? != event.sender {
         return Err(MostroCantDo(CantDoReason::InvalidPeer));
     }
-    // Validated before taking the order lock: for a Lightning address or
-    // LNURL this is an outbound request to a host the buyer chooses, and the
-    // timeout job must not wait on it.
+    // Validated before taking the order lock, so the timeout job never waits
+    // on it. No request is made: a Lightning address or LNURL is checked for
+    // its form only and resolved when it is paid.
     let buyer_invoice = validate_invoice(&msg, &order).await?;
 
     // The waiting-state timeout job (`job_cancel_orders`) moves this same
@@ -163,6 +164,17 @@ pub async fn add_invoice_action<L: CancelLightning + Send + ?Sized>(
     // Buyer can add invoice orders with WaitingBuyerInvoice status
     match ord_status {
         Status::SettledHoldInvoice => {
+            // bipnip: while an attempt is running, the invoice it is paying
+            // must stay the order's: it could still pay the replaced one, or
+            // book its failure against the new one. Same answer as while a
+            // payout is claimed; an attempt before the claim takes seconds.
+            let Some(_attempt) = PayoutAttempt::begin(order.id) else {
+                tracing::warn!(
+                    "add_invoice: a payout attempt for order {} is running; refusing the new invoice",
+                    order.id
+                );
+                return Err(MostroCantDo(CantDoReason::NotAllowedByStatus));
+            };
             pay_new_invoice(&mut order, pool, &msg).await?;
             return Ok(());
         }
@@ -548,6 +560,135 @@ mod tests {
         assert!(queued_actions_for(buyer)
             .await
             .contains(&Action::InvoiceUpdated));
+    }
+
+    /// `add-invoice` with something to be paid at.
+    fn add_payment_request_msg(order_id: uuid::Uuid, payment_request: String) -> Message {
+        Message::new_order(
+            Some(order_id),
+            Some(1),
+            None,
+            Action::AddInvoice,
+            Some(Payload::PaymentRequest(None, payment_request, None)),
+        )
+    }
+
+    /// The buyer replaces the invoice of a settled order while a payout
+    /// attempt is still resolving the old one. It could pay the replaced
+    /// invoice, or book its failure against the new one, so the buyer is
+    /// refused as while a payout is claimed, and can retry once it ended.
+    #[tokio::test]
+    async fn add_invoice_action_is_refused_while_a_payout_attempt_runs() {
+        let pool = setup_pool().await;
+        let ctx = build_ctx(pool.clone());
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+
+        let mut order = waiting_invoice_sell_order(seller, buyer);
+        order.status = Status::SettledHoldInvoice.to_string();
+        order.payment_attempts = 3;
+        order.buyer_invoice = Some("lnbc-current".to_string());
+        let order = order.create(ctx.pool()).await.unwrap();
+
+        // Accepted whatever the test host policy is, and never looked up.
+        let new_address = ::lnurl::lnurl::LnUrl {
+            url: "https://wallet.invalid/.well-known/lnurlp/buyer".to_string(),
+        }
+        .encode();
+        let msg = add_payment_request_msg(order.id, new_address.clone());
+        let event = buyer_event(buyer);
+
+        let attempt = PayoutAttempt::begin(order.id).expect("no attempt runs yet");
+        let result = add_invoice_action(
+            &ctx,
+            msg.clone(),
+            &event,
+            &Keys::generate(),
+            &mut escrow_held(),
+        )
+        .await;
+
+        assert!(
+            matches!(result, Err(MostroCantDo(CantDoReason::NotAllowedByStatus))),
+            "the swap must be refused while an attempt runs: {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.buyer_invoice.as_deref(), Some("lnbc-current"));
+        assert_eq!(stored.payment_attempts, 3);
+        assert!(!queued_actions_for(buyer)
+            .await
+            .contains(&Action::InvoiceUpdated));
+        assert!(
+            PayoutAttempt::begin(order.id).is_none(),
+            "a refused swap must not end the running attempt"
+        );
+
+        drop(attempt);
+        let result =
+            add_invoice_action(&ctx, msg, &event, &Keys::generate(), &mut escrow_held()).await;
+
+        assert!(
+            result.is_ok(),
+            "the same message must be accepted once the attempt ended: {result:?}"
+        );
+        let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+        assert_eq!(stored.buyer_invoice, Some(new_address));
+        assert_eq!(stored.payment_attempts, 0);
+        assert!(queued_actions_for(buyer)
+            .await
+            .contains(&Action::InvoiceUpdated));
+        assert!(
+            PayoutAttempt::begin(order.id).is_some(),
+            "the next payout attempt must not be locked out"
+        );
+    }
+
+    /// The address's host is the buyer's choice and the handler runs on the
+    /// serial message loop, so it must not be asked anything, in either
+    /// status that takes an invoice.
+    #[tokio::test]
+    async fn a_silent_lnurl_host_does_not_hold_up_add_invoice() {
+        let _lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let silent = crate::app::tests::SilentHost::start();
+        let ctx = build_ctx(setup_pool().await);
+
+        for (status, status_after) in [
+            (Status::WaitingBuyerInvoice, Status::Active),
+            (Status::SettledHoldInvoice, Status::SettledHoldInvoice),
+        ] {
+            let seller = Keys::generate().public_key();
+            let buyer = Keys::generate().public_key();
+            let mut order = waiting_invoice_sell_order(seller, buyer);
+            order.status = status.to_string();
+            order.preimage = Some("bb".repeat(32));
+            order.hash = Some("aa".repeat(32));
+            let order = order.create(ctx.pool()).await.unwrap();
+
+            let start = std::time::Instant::now();
+            let result = add_invoice_action(
+                &ctx,
+                add_payment_request_msg(order.id, silent.lnurl()),
+                &buyer_event(buyer),
+                &Keys::generate(),
+                &mut escrow_held(),
+            )
+            .await;
+            let held = start.elapsed();
+
+            assert!(
+                held < crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+                "one invoice in {status} held the message loop for {held:?}"
+            );
+            assert_eq!(silent.connections(), 0, "the sender's host was contacted");
+            assert!(
+                result.is_ok(),
+                "the address must be accepted in {status}: {result:?}"
+            );
+            let stored = Order::by_id(ctx.pool(), order.id).await.unwrap().unwrap();
+            assert_eq!(stored.status, status_after.to_string());
+            assert_eq!(stored.buyer_invoice, Some(silent.lnurl()));
+        }
     }
 
     /// Happy path for a `WaitingBuyerInvoice` order that already has a

@@ -1,5 +1,5 @@
 use crate::config::settings::Settings;
-use crate::lnurl::ln_exists;
+use crate::lnurl::check_address_offline;
 use crate::LN_STATUS;
 
 use chrono::prelude::*;
@@ -109,11 +109,11 @@ pub fn decode_invoice(payment_request: &str) -> Result<Bolt11Invoice, MostroErro
     Ok(invoice)
 }
 
-/// Validates a Lightning Address by checking if it exists and is reachable.
+/// Validates a Lightning Address or LNURL without contacting its host.
 ///
 /// Lightning Addresses are human-readable identifiers (similar to email addresses)
 /// that resolve to Lightning payment endpoints. This function verifies that the
-/// address is properly formatted and that the underlying service is accessible.
+/// address is properly formatted and names a host a payout could be sent to.
 ///
 /// # Arguments
 ///
@@ -121,17 +121,17 @@ pub fn decode_invoice(payment_request: &str) -> Result<Bolt11Invoice, MostroErro
 ///
 /// # Returns
 ///
-/// * `Ok(())` - If the Lightning Address is valid and reachable
-/// * `Err(MostroError)` - If the address is invalid, malformed, or unreachable
+/// * `Ok(())` - If the Lightning Address is well formed and its host allowed
+/// * `Err(MostroError)` - If the address is malformed or its host refused
 ///
 /// # Notes
 ///
-/// This function performs a network request to validate the address, so it may
-/// fail due to network issues even if the address format is correct. The fetch
-/// goes through [`crate::lnurl::ln_exists`] / LNURL host policy (no private or
-/// link-local destinations in production, DNS pin, short timeouts).
+/// bipnip: no request and no DNS lookup is made here, because message handlers
+/// call this on the serial message loop. Whether the address exists shows when
+/// it is paid
+/// ([`crate::app::release::do_payment`]), under the full LNURL host policy.
 async fn validate_lightning_address(payment_request: &str) -> Result<(), MostroError> {
-    if ln_exists(payment_request).await.is_err() {
+    if check_address_offline(payment_request).await.is_err() {
         return Err(MostroInternalErr(ServiceError::InvoiceInvalidError));
     }
     Ok(())
@@ -258,8 +258,8 @@ async fn validate_bolt11_invoice(
 /// This function is typically used to validate buyer invoices in trading contexts
 /// where the exact payment format may vary depending on user preference.
 /// BOLT11 invoices must meet `min_payment_amount`, the node's floor on order
-/// sizes. Lightning Address / LNURL existence checks use the shared LNURL host
-/// policy in `src/lnurl.rs` (SSRF bounds, DNS pin, timeouts).
+/// sizes. A Lightning Address or LNURL is checked for its form and its host
+/// only, without a request (see [`crate::lnurl::check_address_offline`]).
 pub async fn is_valid_invoice(
     payment_request: String,
     amount: Option<u64>,
@@ -276,11 +276,15 @@ pub async fn is_valid_invoice(
 /// setting bounds the order sizes users pick, while `amount` here is computed
 /// by the node and can fall below it (e.g. 500 sats from the default bond
 /// settings). The invoice must still be for exactly `amount`, or amountless.
+///
+/// bipnip: BOLT11 only. The bond payout decodes what is stored here and never
+/// resolves an address, so an accepted Lightning Address or LNURL could not be
+/// paid and its owner would be asked for an invoice again and again.
 pub async fn is_valid_bond_payout_invoice(
     payment_request: String,
     amount: u64,
 ) -> Result<(), MostroError> {
-    validate_payment_request(&payment_request, Some(amount), None, 0).await
+    validate_bolt11_invoice(&payment_request, Some(amount), None, 0).await
 }
 
 async fn validate_payment_request(
@@ -305,6 +309,7 @@ mod tests {
     use super::*;
     use crate::config::MOSTRO_CONFIG;
     use axum::{http::StatusCode, routing::get, Json, Router};
+    use futures::FutureExt;
 
     use mostro_core::error::{MostroError::MostroInternalErr, ServiceError};
     use serde_json::json;
@@ -817,6 +822,82 @@ mod tests {
         );
     }
 
+    /// A loopback host that takes connections and never answers, and an LNURL
+    /// that names it.
+    async fn silent_lnurl_host() -> (TcpListener, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lnurl = LnUrl {
+            url: format!("http://{addr}/.well-known/lnurlp/alice"),
+        }
+        .encode();
+        (listener, lnurl)
+    }
+
+    /// Fails if anyone connected to `listener` before this call: connections
+    /// are accepted in the order they were made, so the first one is then not
+    /// the one made here.
+    async fn assert_never_contacted(listener: &TcpListener) {
+        let ours = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (_, first_peer) = listener.accept().await.unwrap();
+        assert_eq!(
+            first_peer,
+            ours.local_addr().unwrap(),
+            "the host must not be contacted"
+        );
+    }
+
+    /// Message handlers call this on the serial message loop, so a host its
+    /// sender chose must not be able to make it wait: one poll is enough.
+    #[tokio::test]
+    async fn is_valid_invoice_never_contacts_the_lnurl_host() {
+        init_settings_test();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let (listener, lnurl) = silent_lnurl_host().await;
+
+        let result = is_valid_invoice(lnurl, Some(5_000), None).now_or_never();
+        assert_eq!(
+            result,
+            Some(Ok(())),
+            "an allowed host must be accepted at once"
+        );
+        assert_never_contacted(&listener).await;
+    }
+
+    /// The bond payout decodes what is stored and never resolves an address,
+    /// so one must be refused here even though an order would take it.
+    #[tokio::test]
+    async fn bond_payout_invoice_refuses_an_address_an_order_would_take() {
+        init_settings_test();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let (listener, lnurl) = silent_lnurl_host().await;
+        let share = Settings::get_mostro().min_payment_amount as u64 - 1;
+        assert!(share > 0, "test needs a non-trivial min_payment_amount");
+
+        for address in ["alice@127.0.0.1".to_string(), lnurl] {
+            assert_eq!(
+                is_valid_invoice(address.clone(), Some(share), None).await,
+                Ok(()),
+                "{address}: only the bond rule may refuse it"
+            );
+            assert_eq!(
+                is_valid_bond_payout_invoice(address.clone(), share).now_or_never(),
+                Some(Err(MostroInternalErr(ServiceError::InvoiceInvalidError))),
+                "{address}: a bond payout takes BOLT11 only"
+            );
+        }
+        assert_never_contacted(&listener).await;
+
+        // What the winner is asked for instead, also for a share below the
+        // order minimum.
+        let bolt11 = build_test_invoice(Some(share * 1_000), 86_400);
+        assert_eq!(is_valid_bond_payout_invoice(bolt11, share).await, Ok(()));
+    }
+
     #[tokio::test]
     async fn test_lnurl_validation_with_test_server() {
         init_settings_test();
@@ -851,12 +932,15 @@ mod tests {
             "Valid Lightning address should pass validation: {result:?}"
         );
 
-        // Test with an invalid Lightning address
-        let invalid_address = "nonexistent@127.0.0.1".to_string();
-        let result = is_valid_invoice(invalid_address, None, None).await;
-        assert!(
-            result.is_err(),
-            "Invalid Lightning address should fail validation"
+        // Test with an invalid Lightning address. Only its host knows that it
+        // does not exist, and `is_valid_invoice` no longer asks. The server's
+        // 404 is `LnAddressParseError`, a server that did not answer would be
+        // `NoAPIResponse`.
+        let result = crate::lnurl::ln_exists("nonexistent@127.0.0.1").await;
+        assert_eq!(
+            result,
+            Err(MostroInternalErr(ServiceError::LnAddressParseError)),
+            "Invalid Lightning address should fail the existence check"
         );
 
         // Cleanup

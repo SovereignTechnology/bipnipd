@@ -1558,6 +1558,32 @@ pub async fn find_failed_payment(pool: &SqlitePool) -> Result<Vec<Order>, Mostro
     Ok(order)
 }
 
+/// bipnip: `order_id` as it is now, if its buyer is still owed a payout that
+/// nobody has claimed: in `settled-hold-invoice` with no payout marker.
+///
+/// A payout attempt may start from a copy read earlier. By then the order can
+/// be paid, claimed, or carry another invoice, and failing the old one would
+/// tell the buyer about a payment they are no longer waiting for. This is only
+/// a look, the claim ([`claim_buyer_payout`]) still decides; it also checks
+/// `hold_settled_at`, which is therefore not asked for here.
+pub async fn find_order_owed_payout(
+    pool: &SqlitePool,
+    order_id: Uuid,
+) -> Result<Option<Order>, MostroError> {
+    sqlx::query_as::<_, Order>(
+        r#"
+          SELECT *
+          FROM orders
+          WHERE id = ? AND status = 'settled-hold-invoice'
+            AND payout_payment_hash IS NULL
+        "#,
+    )
+    .bind(order_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| MostroInternalErr(ServiceError::DbAccessError(e.to_string())))
+}
+
 // Drop-when: MostroP2P/mostro#1146 (upstream's durable record of owed Lightning work)
 /// Orders whose escrow is settled but whose buyer payout never got claimed:
 /// either the process died between the hold-invoice settle and the payout
@@ -5517,6 +5543,81 @@ mod tests {
             result.is_empty(),
             "Orders with a payout in flight must be excluded from retry"
         );
+    }
+
+    // -- Tests for find_order_owed_payout --
+
+    #[tokio::test]
+    async fn find_order_owed_payout_returns_the_row_as_it_is_now() {
+        let pool = setup_orders_db().await.unwrap();
+        let id = uuid::Uuid::new_v4();
+        // An older order whose buyer is owed a payout too: only the id may
+        // tell them apart.
+        insert_settled_order(&pool, uuid::Uuid::new_v4(), "settled-hold-invoice").await;
+        insert_settled_order(&pool, id, "settled-hold-invoice").await;
+        // Written after the caller read its own copy of the order.
+        sqlx::query(
+            "UPDATE orders SET buyer_invoice = 'replaced', failed_payment = 1, \
+             payment_attempts = 2 WHERE id = ?",
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let order = super::find_order_owed_payout(&pool, id)
+            .await
+            .unwrap()
+            .expect("the buyer is still owed the payout");
+        assert_eq!(order.id, id);
+        assert_eq!(order.buyer_invoice.as_deref(), Some("replaced"));
+        assert!(order.failed_payment);
+        assert_eq!(order.payment_attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn find_order_owed_payout_ignores_other_statuses() {
+        let pool = setup_orders_db().await.unwrap();
+        for status in [
+            "active",
+            "fiat-sent",
+            "dispute",
+            "success",
+            "settled-by-admin",
+            "completed-by-admin",
+            "canceled-by-admin",
+        ] {
+            let id = uuid::Uuid::new_v4();
+            insert_settled_order(&pool, id, status).await;
+            let found = super::find_order_owed_payout(&pool, id).await.unwrap();
+            assert!(found.is_none(), "{status}: no payout is owed");
+        }
+    }
+
+    #[tokio::test]
+    async fn find_order_owed_payout_ignores_a_claimed_payout() {
+        let pool = setup_orders_db().await.unwrap();
+        let claimed = uuid::Uuid::new_v4();
+        insert_inflight_order(&pool, claimed, &"a".repeat(64), Some(1000)).await;
+        // A claim from before `payout_claimed_at` existed counts as well.
+        let legacy = uuid::Uuid::new_v4();
+        insert_inflight_order(&pool, legacy, &"b".repeat(64), None).await;
+
+        for id in [claimed, legacy] {
+            let found = super::find_order_owed_payout(&pool, id).await.unwrap();
+            assert!(found.is_none(), "a claimed payout must not start again");
+        }
+    }
+
+    #[tokio::test]
+    async fn find_order_owed_payout_ignores_an_unknown_order() {
+        let pool = setup_orders_db().await.unwrap();
+        insert_settled_order(&pool, uuid::Uuid::new_v4(), "settled-hold-invoice").await;
+
+        let found = super::find_order_owed_payout(&pool, uuid::Uuid::new_v4())
+            .await
+            .unwrap();
+        assert!(found.is_none());
     }
 
     // -- Tests for the in-flight payout marker --

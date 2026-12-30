@@ -868,6 +868,49 @@ mod tests {
             assert_eq!(stored.status, Status::WaitingBuyerInvoice.to_string());
             assert_eq!(stored.buyer_pubkey, Some(taker.to_string()));
         }
+
+        /// The address's host is the taker's choice and the handler runs on
+        /// the serial message loop, so it must not be asked anything. (The
+        /// check comes before the taker-bond branch, whose switch is the
+        /// process-wide `MOSTRO_CONFIG` and cannot be turned on here.)
+        #[tokio::test]
+        async fn a_silent_lnurl_host_does_not_hold_up_a_take() {
+            let _lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+            let _guard = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+            let silent = crate::app::tests::SilentHost::start();
+            let ctx = build_ctx(setup_pool().await);
+            let maker = Keys::generate().public_key();
+            let taker = Keys::generate().public_key();
+            let order = pending_sell_order(maker).create(ctx.pool()).await.unwrap();
+            let msg = Message::new_order(
+                Some(order.id),
+                Some(1),
+                Some(1),
+                Action::TakeSell,
+                Some(Payload::PaymentRequest(None, silent.lnurl(), None)),
+            );
+
+            let start = std::time::Instant::now();
+            let result = take_sell_action(&ctx, msg, &taker_event(taker), &Keys::generate()).await;
+            let held = start.elapsed();
+
+            assert!(
+                held < crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+                "one take held the message loop for {held:?}"
+            );
+            assert_eq!(silent.connections(), 0, "the sender's host was contacted");
+            // The address was accepted: the take got as far as the hold
+            // invoice, which needs an LND.
+            assert!(
+                matches!(
+                    result,
+                    Err(MostroInternalErr(
+                        ServiceError::LnNodeError(_) | ServiceError::HoldInvoiceError(_)
+                    ))
+                ),
+                "expected the take to reach the hold invoice: {result:?}"
+            );
+        }
     }
 
     /// A no-invoice sell take that loses the CAS to a take which left the

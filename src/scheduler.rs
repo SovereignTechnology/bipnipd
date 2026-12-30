@@ -420,6 +420,37 @@ async fn job_health_event_send(ctx: AppContext) {
     tokio::spawn(crate::app::health::publisher::run_health_publisher(ctx));
 }
 
+/// bipnip: how many failed payouts one retry pass drives at once. Fewer than the
+/// host lookups `lnurl` allows at a time, so that a pass normally leaves some to
+/// a release. (Not always: a lookup that outlives its time limit keeps its slot
+/// until it ends, while the pass has moved on.)
+const RETRY_PASS_CONCURRENCY: usize = 16;
+
+/// Retry every failed buyer payout that has attempts left.
+///
+/// bipnip: several at once, because an attempt can wait about 12 s for the host
+/// in the buyer's Lightning address, and the other buyers' retries and the rest
+/// of the job's pass should not wait for it too.
+// Drop-when: 2027-06-01 (review: does upstream retry payouts concurrently by then?)
+async fn retry_failed_payouts(ctx: &AppContext, retries_number: i64) {
+    let failed = match crate::db::find_failed_payment(ctx.pool()).await {
+        Ok(failed) => failed,
+        Err(e) => {
+            error!("failed to query failed payouts: {e}");
+            return;
+        }
+    };
+    use futures::StreamExt as _;
+    futures::stream::iter(failed)
+        .filter(|order| std::future::ready(order.payment_attempts < retries_number))
+        .for_each_concurrent(RETRY_PASS_CONCURRENCY, |order| async move {
+            if let Err(e) = do_payment(ctx, order, None).await {
+                error!("{e}");
+            }
+        })
+        .await;
+}
+
 async fn job_retry_failed_payments(ctx: AppContext) {
     let ln_settings = &ctx.settings().lightning;
     let retries_number = ln_settings.payment_attempts as i64;
@@ -446,15 +477,7 @@ async fn job_retry_failed_payments(ctx: AppContext) {
                 continue;
             }
 
-            if let Ok(payment_failed_list) = crate::db::find_failed_payment(ctx.pool()).await {
-                for payment_failed in payment_failed_list.into_iter() {
-                    if payment_failed.payment_attempts < retries_number {
-                        if let Err(e) = do_payment(&ctx, payment_failed.clone(), None).await {
-                            error!("{e}");
-                        }
-                    }
-                }
-            }
+            retry_failed_payouts(&ctx, retries_number).await;
 
             // Stranded escrow: the settle landed but the buyer payout was
             // never claimed (process died between the two). Re-drive those
@@ -3887,6 +3910,127 @@ mod tests {
         .await;
         assert_eq!(*sent.lock().await, vec![first.id, second.id]);
         assert!(queue.read().await.is_empty());
+    }
+
+    /// A context that allows three payout attempts; the defaults allow none.
+    async fn retrying_ctx() -> AppContext {
+        let mut settings = test_settings();
+        settings.lightning.payment_attempts = 3;
+        settings.lightning.payment_retries_interval = 60;
+        TestContextBuilder::new()
+            .with_pool(migrated_ctx().await.pool_arc())
+            .with_settings(settings)
+            .build()
+    }
+
+    /// A settled order whose payout to `buyer_invoice` failed `attempts` times.
+    async fn failed_payout(ctx: &AppContext, buyer_invoice: Option<String>, attempts: i64) -> Uuid {
+        let order = Order {
+            id: Uuid::new_v4(),
+            status: Status::SettledHoldInvoice.to_string(),
+            kind: mostro_core::order::Kind::Sell.to_string(),
+            buyer_pubkey: Some(hex_key()),
+            seller_pubkey: Some(hex_key()),
+            buyer_invoice,
+            amount: 1_000,
+            failed_payment: true,
+            payment_attempts: attempts,
+            ..Default::default()
+        };
+        let order = order.create(ctx.pool()).await.unwrap();
+        crate::db::test_mark_hold_settled(ctx.pool(), order.id).await;
+        order.id
+    }
+
+    /// The attempts of every order, fewest first.
+    async fn payout_attempts(ctx: &AppContext) -> Vec<i64> {
+        sqlx::query_scalar("SELECT payment_attempts FROM orders ORDER BY payment_attempts")
+            .fetch_all(ctx.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_retry_job_drives_failed_payouts() {
+        let ctx = retrying_ctx().await;
+        // Without an invoice an attempt fails at once and asks nobody.
+        failed_payout(&ctx, None, 1).await;
+
+        job_retry_failed_payments(ctx.clone()).await;
+
+        crate::app::release::test_utils::wait_for("the job to retry the payout", async || {
+            payout_attempts(&ctx).await == [2]
+        })
+        .await;
+    }
+
+    /// Runs one retry pass, and returns how many of `orders` had an attempt at
+    /// work at the same time, at most. `seen` gets the number after every poll.
+    ///
+    /// Counted between the polls of the pass, not by the clock or by what the
+    /// host got: on a busy machine lookups run out of time before they have
+    /// asked it, and the next orders rightly take their places.
+    async fn most_at_work(ctx: &AppContext, orders: &[Uuid], seen: impl Fn(usize)) -> usize {
+        let mut pass = std::pin::pin!(retry_failed_payouts(ctx, 3));
+        let mut most = 0;
+        std::future::poll_fn(|cx| {
+            let polled = std::future::Future::poll(pass.as_mut(), cx);
+            let running = |id: &&Uuid| crate::app::payout_attempt::is_running(**id);
+            let at_work = orders.iter().filter(running).count();
+            most = most.max(at_work);
+            seen(at_work);
+            polled
+        })
+        .await;
+        most
+    }
+
+    /// Several retries are at work at once, but no more than
+    /// [`RETRY_PASS_CONCURRENCY`], and the rest get their turn.
+    #[tokio::test]
+    async fn a_retry_pass_is_limited_and_reaches_every_order() {
+        use crate::app::release::test_utils::MuteHost;
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let ctx = retrying_ctx().await;
+        let host = MuteHost::dead().await;
+        let mut orders = Vec::new();
+        for _ in 0..RETRY_PASS_CONCURRENCY + 4 {
+            orders.push(failed_payout(&ctx, Some(host.lnurl.clone()), 1).await);
+        }
+
+        let most = most_at_work(&ctx, &orders, |_| ()).await;
+
+        assert_eq!(most, RETRY_PASS_CONCURRENCY);
+        assert_eq!(payout_attempts(&ctx).await, vec![2; orders.len()]);
+    }
+
+    /// Orders whose buyers gave an address on a silent host must not hold up
+    /// the retries of everybody behind them.
+    #[tokio::test]
+    async fn a_retry_pass_does_not_wait_for_one_silent_host_after_another() {
+        use crate::app::release::test_utils::MuteHost;
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let ctx = retrying_ctx().await;
+        let host = MuteHost::silent().await;
+        let mut orders = Vec::new();
+        for _ in 0..3 {
+            orders.push(failed_payout(&ctx, Some(host.lnurl.clone()), 1).await);
+        }
+        // Out of attempts: waits for another invoice, not for a retry.
+        orders.push(failed_payout(&ctx, Some(host.lnurl.clone()), 3).await);
+
+        let most = most_at_work(&ctx, &orders, |at_work| {
+            // All that can be are at work. No need to wait for the host.
+            if at_work == 3 {
+                host.hang_up();
+            }
+        })
+        .await;
+
+        assert_eq!(most, 3);
+        assert_eq!(payout_attempts(&ctx).await, [2, 2, 2, 3]);
     }
 
     #[tokio::test]

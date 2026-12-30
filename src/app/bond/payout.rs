@@ -4821,6 +4821,71 @@ mod tests {
         ));
     }
 
+    /// The bond payout pays a BOLT11 invoice and never resolves an address,
+    /// so an address must be refused when it is submitted, without asking its
+    /// host, and must not take the place of the invoice that can be paid.
+    #[tokio::test]
+    async fn add_bond_invoice_takes_only_a_bolt11_invoice() {
+        init_test_settings();
+        // Loopback hosts are allowed, so that only the BOLT11 rule refuses.
+        let _lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _guard = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let silent = crate::app::tests::SilentHost::start();
+        let pool = setup_pool().await;
+        let ctx = build_ctx(&pool);
+        let keys = Keys::generate();
+        let order_id = Uuid::new_v4();
+        insert_order(&pool, order_id, maker_pk(), taker_pk()).await;
+        let bond = pending_payout_bond(
+            order_id,
+            taker_pk(),
+            10_000,
+            5_000,
+            Utc::now().timestamp(),
+            None,
+            None,
+        );
+        let bond = create_bond(&pool, bond).await.unwrap();
+        let winner = PublicKey::from_str(maker_pk()).unwrap();
+        let stored_invoice = || async {
+            let (invoice,): (Option<String>,) =
+                sqlx::query_as("SELECT payout_invoice FROM bonds WHERE id = ?")
+                    .bind(bond.id)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            invoice
+        };
+
+        for address in ["winner@127.0.0.1".to_string(), silent.lnurl()] {
+            let msg = add_invoice_msg(Some(order_id), Some(&address));
+            let event = unwrapped_from(winner, &msg);
+            let start = std::time::Instant::now();
+            let result = add_bond_invoice_action(&ctx, msg, &event, &keys).await;
+            let held = start.elapsed();
+
+            assert!(
+                matches!(result, Err(MostroCantDo(CantDoReason::InvalidInvoice))),
+                "{address} must be answered with invalid_invoice: {result:?}"
+            );
+            assert!(
+                held < crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+                "{address} held the message loop for {held:?}"
+            );
+            assert_eq!(silent.connections(), 0, "the sender's host was contacted");
+            assert_eq!(stored_invoice().await, None);
+        }
+
+        // The refusals cost the winner nothing: the claim is still open.
+        let invoice = signed_test_invoice(5_000);
+        let msg = add_invoice_msg(Some(order_id), Some(&invoice));
+        let event = unwrapped_from(winner, &msg);
+        add_bond_invoice_action(&ctx, msg, &event, &keys)
+            .await
+            .expect("an invoice for the exact share must be accepted");
+        assert_eq!(stored_invoice().await, Some(invoice));
+    }
+
     #[tokio::test]
     async fn add_bond_invoice_happy_path_persists_and_acks() {
         // Full inbound flow: fresh signed bolt11 whose amount equals the

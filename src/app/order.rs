@@ -825,6 +825,137 @@ mod tests {
             assert_eq!(order_count(&ctx).await, 3);
         }
 
+        // ── Buyer's Lightning address ────────────────────────────────────
+
+        /// A buy order whose maker already names where to be paid.
+        fn buy_order_message(buyer_invoice: String) -> Message {
+            let order = SmallOrder {
+                kind: Some(mostro_core::order::Kind::Buy),
+                amount: 1_000,
+                fiat_code: "USD".to_string(),
+                fiat_amount: 100,
+                payment_method: "SEPA".to_string(),
+                buyer_invoice: Some(buyer_invoice),
+                ..Default::default()
+            };
+            Message::new_order(
+                None,
+                Some(1),
+                None,
+                Action::NewOrder,
+                Some(Payload::Order(order)),
+            )
+        }
+
+        fn lnurl_to(url: &str) -> String {
+            ::lnurl::lnurl::LnUrl {
+                url: url.to_string(),
+            }
+            .encode()
+        }
+
+        /// Run `order_action` as a full-privacy maker who wants to be paid at
+        /// `buyer_invoice`.
+        async fn place_buy_order(
+            ctx: &AppContext,
+            buyer_invoice: String,
+        ) -> Result<(), MostroError> {
+            let mut event = create_test_unwrapped_message();
+            event.identity = event.sender;
+            order_action(
+                ctx,
+                buy_order_message(buyer_invoice),
+                &event,
+                &create_test_keys(),
+            )
+            .await
+        }
+
+        /// The address stored with the only order. `place_buy_order` ends in
+        /// a broadcast failure offline, after the row is written.
+        async fn stored_buyer_invoice(ctx: &AppContext) -> Option<String> {
+            let (stored,): (Option<String>,) =
+                sqlx::query_as("SELECT buyer_invoice FROM orders LIMIT 1")
+                    .fetch_one(ctx.pool())
+                    .await
+                    .expect("order row must be persisted");
+            stored
+        }
+
+        /// The address's host is the sender's choice and the handler runs on
+        /// the serial message loop, so it must not be asked anything.
+        #[tokio::test]
+        async fn a_silent_lnurl_host_does_not_hold_up_a_new_order() {
+            init_globals();
+            let _lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+            let _guard = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+            let silent = crate::app::tests::SilentHost::start();
+            let ctx = create_migrated_ctx().await;
+
+            let start = std::time::Instant::now();
+            let result = place_buy_order(&ctx, silent.lnurl()).await;
+            let held = start.elapsed();
+
+            assert!(
+                held < crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+                "one new order held the message loop for {held:?}"
+            );
+            assert_eq!(silent.connections(), 0, "the sender's host was contacted");
+            assert!(
+                matches!(result, Err(MostroInternalErr(ServiceError::NostrError(_)))),
+                "expected the order to reach publication: {result:?}"
+            );
+            assert_eq!(stored_buyer_invoice(&ctx).await, Some(silent.lnurl()));
+        }
+
+        /// Place an order to be paid at `url` under the production host
+        /// policy, and expect it to be refused. LNURLs, because a test build
+        /// turns `user@host` into plain `http`, which is refused for its
+        /// scheme before the rule under test is reached.
+        async fn assert_buyer_address_refused(url: &str) {
+            let ctx = create_migrated_ctx().await;
+            let result = place_buy_order(&ctx, lnurl_to(url)).await;
+            assert!(
+                matches!(result, Err(MostroCantDo(CantDoReason::InvalidInvoice))),
+                "{url} must be answered with invalid_invoice: {result:?}"
+            );
+            assert_eq!(order_count(&ctx).await, 0, "{url} must not reach the book");
+        }
+
+        /// A typo such as `alice@walletofsatoshi` is still answered at once,
+        /// not only when the trade is paid out.
+        #[tokio::test]
+        async fn a_buyer_address_without_a_dot_is_refused() {
+            init_globals();
+            let _lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+            crate::lnurl::allow_private_lnurl_hosts_for_test(false);
+
+            assert_buyer_address_refused("https://walletofsatoshi/.well-known/lnurlp/alice").await;
+
+            // Control: with a dot the same order goes through, although this
+            // name cannot exist (RFC 6761) and so was not looked up.
+            let ctx = create_migrated_ctx().await;
+            let spelled_out = lnurl_to("https://walletofsatoshi.invalid/.well-known/lnurlp/alice");
+            let result = place_buy_order(&ctx, spelled_out.clone()).await;
+            assert!(
+                matches!(result, Err(MostroInternalErr(ServiceError::NostrError(_)))),
+                "expected the order to reach publication: {result:?}"
+            );
+            assert_eq!(stored_buyer_invoice(&ctx).await, Some(spelled_out));
+        }
+
+        #[tokio::test]
+        async fn a_buyer_address_on_a_private_ip_is_refused() {
+            init_globals();
+            let _lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+            crate::lnurl::allow_private_lnurl_hosts_for_test(false);
+
+            for host in ["10.0.0.1", "127.0.0.1", "192.168.1.1"] {
+                let url = format!("https://{host}/.well-known/lnurlp/alice");
+                assert_buyer_address_refused(&url).await;
+            }
+        }
+
         // ── Mint choice (issue #1046) ────────────────────────────────────
 
         const MINT_A: &str = "https://mint-a.example.com";

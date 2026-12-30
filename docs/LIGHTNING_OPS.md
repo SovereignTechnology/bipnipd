@@ -62,8 +62,9 @@ Comprehensive validation supporting:
 3. Minimum payment amount enforcement (`mostro_settings.min_payment_amount`)
 4. Expiration validation (`invoice.is_expired()`)
 5. Expiration window compliance: `expires_at > now + invoice_expiration_window`
-6. Lightning Address / LNURL existence via `ln_exists` (see LNURL host policy below)
-7. LNURL-pay metadata must advertise `tag: payRequest`
+6. Lightning Address / LNURL: form and host only, via `check_address_offline`. No request and no DNS lookup is made here (see "No fetch by message handlers" below), so an address that is well formed but does not exist passes and is found out when it is paid
+
+A bond winner's payout invoice (`fn is_valid_bond_payout_invoice`) must be BOLT11: the bond payout does not resolve addresses, so a Lightning Address or LNURL is refused with `invalid_invoice`.
 
 **Entry**: `src/lightning/invoice.rs` (`fn is_valid_invoice`)
 
@@ -84,17 +85,23 @@ Buyer- and operator-supplied Lightning Addresses and LNURL-pay strings are resol
 |---------|----------|
 | Scheme | `https` only, plus plain `http` for `.onion` hosts (LUD-01); clearnet `http` is refused, since anyone on the path could swap the callback's invoice and take the payout. Applies to the metadata URL and the callback, and an `http` LNURL is rejected when the buyer submits it. Userinfo rejected |
 | Host policy | Rejects link-local, CGNAT (`100.64.0.0/10`), NAT64 (`64:ff9b::/96`), multicast, unspecified, documentation ranges; loopback/RFC1918 forbidden in production (test-only allow guard for local mocks) |
-| DNS | Lookup capped (~2s); result pinned via reqwest `.resolve` (no rebinding) |
+| DNS | Lookup capped (~2s), at most 32 at once (further ones wait for a slot); result pinned via reqwest `.resolve` (no rebinding) |
 | Redirects | Disabled (`Policy::none()`) |
-| Timeouts | Connect ~2s, full request ~4s (bounds serial message-loop stall) |
+| Timeouts | Connect ~2s, full request ~4s, per fetch. A payout attempt makes two fetches, so about 12s with DNS, plus any wait for a lookup slot |
 | Errors | LNURL `status: ERROR`, missing `payRequest`, amount out of range, empty `pr` → `Err` (not soft empty success) |
 
+**No fetch by message handlers**: the daemon handles one message at a time, so handlers check an address offline only, and the payout that resolves it runs in its own task (`fn spawn_payment`). A buyer whose address turns out not to exist is told `payment-failed` and, after the last retry, asked for a new invoice (with `payment_attempts` of 2 or more); the sats stay on the node meanwhile, and the buyer can send another invoice at any time in between.
+
 **Public helpers**:
-- `ln_exists` — metadata probe (`payRequest` tag)
+- `check_address_offline` — what message handlers use: parse, scheme, userinfo, forbidden IP literals, and hosts no payout can reach (IPv6 literals, `.onion`, names without a dot)
+- `ln_exists` — metadata probe (`payRequest` tag); makes a request, so never from a message handler
 - `resolv_ln_address` — resolve to BOLT11 `pr` (LUD-12 comment when allowed)
 - `extract_lnurl` — parse address/LNURL to a single `Url` (no second parse at callers)
 
 **Payout path** (`src/app/release.rs`, `fn do_payment`):
+- Runs in its own task after a release or an admin settle (`fn spawn_payment`), and in the retry job's task
+- One attempt per order at a time (`src/app/payout_attempt.rs`); a second one is skipped. Meanwhile `add-invoice` for that order is refused with `not_allowed_by_status`, as it is while a payout is claimed
+- Reads the order again first and pays the invoice it holds now; an order that is no longer owed a payout is left alone
 - Resolves Lightning Addresses under the policy above
 - Decodes non-empty `pr` as BOLT11 before LND `send_payment`
 - Resolve/decode/`send_payment` failures go through `check_failure_retries` bookkeeping and return `Err` (does not spawn an empty status watcher or report success)

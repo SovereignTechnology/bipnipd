@@ -1,6 +1,7 @@
 use crate::app::bond;
 use crate::app::context::AppContext;
 use crate::app::dispute::close_dispute_after_resolution;
+use crate::app::payout_attempt::PayoutAttempt;
 use crate::escrow::EscrowBackend;
 use crate::lightning::failure::{FailureClass, PayoutFailure};
 use crate::lightning::invoice::{decode_invoice, validate_payout_invoice};
@@ -956,7 +957,7 @@ pub async fn release_action(
     bond::release_taker_bonds_for_order_or_warn(pool, order.id, "release_action").await;
 
     // Finally we try to pay buyer's invoice
-    let _ = do_payment(ctx, order, request_id).await;
+    spawn_payment(ctx, order, request_id);
 
     Ok(())
 }
@@ -1136,7 +1137,9 @@ async fn handle_child_order(
 /// not that it settled: everything up to and including the idempotency claim
 /// runs inline — bounded work only — and the `send_payment` call itself runs
 /// in a background task so a payment that never reaches a terminal state
-/// (hold invoice, HTLC stuck in route) cannot freeze the event loop. The
+/// (hold invoice, HTLC stuck in route) cannot hold up the caller. "Bounded" is
+/// still seconds when the buyer's address has to be resolved, so message
+/// handlers go through [`spawn_payment`] instead of awaiting this. The
 /// task is bounded by [`PAYOUT_SEND_PAYMENT_TIMEOUT`]; on timeout the claim
 /// marker is kept and `reconcile_inflight_payout` owns the outcome.
 ///
@@ -1152,10 +1155,33 @@ async fn handle_child_order(
 /// `PaymentStatus::Failed` updates bump the same retry bookkeeping from the
 /// background task. Callers such as `release_action` ignore the result after
 /// hold settlement — retries are driven by the failed-payment job.
+///
+/// bipnip: one attempt per order at a time ([`PayoutAttempt`]), on the order as
+/// it is now rather than as the caller read it. Two more paths therefore return
+/// `Ok(())` without bookkeeping: another attempt is running, and the order is
+/// no longer owed a payout.
 pub async fn do_payment(
     ctx: &AppContext,
     order: Order,
     request_id: Option<u64>,
+) -> Result<(), MostroError> {
+    let Some(attempt) = PayoutAttempt::begin(order.id) else {
+        info!(
+            "Order id {}: a payout attempt is already running; skipping this one",
+            order.id
+        );
+        return Ok(());
+    };
+    run_payout_attempt(ctx, order, request_id, attempt).await
+}
+
+/// [`do_payment`] once its attempt has begun. `_attempt` is held until this
+/// returns: past the claim, or past the record of the failure.
+async fn run_payout_attempt(
+    ctx: &AppContext,
+    order: Order,
+    request_id: Option<u64>,
+    _attempt: PayoutAttempt,
 ) -> Result<(), MostroError> {
     // Our own node cannot pay right now (#1063): do not even try. The order
     // is left where `job_retry_failed_payments` finds it once LND recovers,
@@ -1174,6 +1200,27 @@ pub async fn do_payment(
         ctx.health_stats().forget_failure_side(order.id);
         return defer_payout_durably(ctx.pool(), order.id).await;
     }
+    // The caller's copy may be old: a retry pass reads its whole list first,
+    // and the buyer may have sent another invoice since.
+    let order = match crate::db::find_order_owed_payout(ctx.pool(), order.id).await {
+        Ok(Some(current)) => current,
+        Ok(None) => {
+            warn!(
+                "Order id {}: not in settled-hold-invoice, or a payout is already claimed; skipping this attempt",
+                order.id
+            );
+            return Ok(());
+        }
+        // Go on with the caller's copy, so that a failure is still recorded
+        // below. The claim decides whether anything is paid.
+        Err(e) => {
+            warn!(
+                "Order id {}: could not re-read the order before its payout: {e}",
+                order.id
+            );
+            order
+        }
+    };
     // Single bookkeeping point for the pre-claim paths. An `Err` out of
     // `dispatch_payout` means the buyer was not paid *and* no payout marker
     // was left behind, so the order has to be marked `failed_payment` here:
@@ -1192,6 +1239,37 @@ pub async fn do_payment(
             Err(e)
         }
     }
+}
+
+/// bipnip: run [`do_payment`] in its own task.
+///
+/// For message handlers, whatever kind of invoice the buyer gave: resolving a
+/// Lightning address is a network request, and handlers do not wait for those.
+/// The caller has stored `settled-hold-invoice`
+/// and `hold_settled_at` before this, so if the process dies before the payout
+/// is claimed the stranded-payout re-drive finds the order.
+///
+/// The attempt begins here, not in the task: an `add-invoice` handled before
+/// the task first runs would otherwise take it, and the payout would wait for
+/// the re-drive.
+// Drop-when: upstream Mostro runs the payout in a task of its own
+pub fn spawn_payment(ctx: &AppContext, order: Order, request_id: Option<u64>) {
+    let attempt = PayoutAttempt::begin(order.id);
+    let ctx = ctx.clone();
+    tokio::spawn(async move {
+        let order_id = order.id;
+        let Some(attempt) = attempt else {
+            // Only the admin RPC, which runs beside the message loop, can meet
+            // the buyer replacing the invoice right now. The next retry pass
+            // pays the new one; no attempt is counted.
+            info!("Order id {order_id}: its invoice is being replaced; leaving the payout to the retry job");
+            let _ = defer_payout_durably(ctx.pool(), order_id).await;
+            return;
+        };
+        if let Err(e) = run_payout_attempt(&ctx, order, request_id, attempt).await {
+            warn!("Order id {order_id}: buyer payout attempt failed: {e}");
+        }
+    });
 }
 
 /// Body of [`do_payment`]: the bounded inline work — resolve the payout
@@ -2529,8 +2607,102 @@ async fn order_for_greater(
     Ok((new_order.clone(), event))
 }
 
+/// Stand-ins for the host a buyer's LNURL names, shared with the tests of
+/// `admin_settle`.
+#[cfg(test)]
+pub(crate) mod test_utils {
+    use super::{Duration, LnUrl, PayoutAttempt};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tokio::time::Instant;
+
+    /// A loopback host that takes requests and never answers one. Loopback has
+    /// to be allowed while it is used (`AllowPrivateLnurlHostsGuard`).
+    pub(crate) struct MuteHost {
+        pub(crate) lnurl: String,
+        asked: Arc<AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl MuteHost {
+        /// Keeps every connection open: a request waits for [`Self::hang_up`]
+        /// or for its own timeout.
+        pub(crate) async fn silent() -> Self {
+            Self::start(true).await
+        }
+
+        /// Closes every connection: a request fails at once.
+        pub(crate) async fn dead() -> Self {
+            Self::start(false).await
+        }
+
+        async fn start(keep_open: bool) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let count = asked.clone();
+            let server = tokio::spawn(async move {
+                let mut open = Vec::new();
+                while let Ok((connection, _)) = listener.accept().await {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if keep_open {
+                        open.push(connection);
+                    }
+                }
+            });
+            let lnurl = LnUrl {
+                url: format!("http://{addr}/.well-known/lnurlp/payout"),
+            }
+            .encode();
+            Self {
+                lnurl,
+                asked,
+                server,
+            }
+        }
+
+        /// How many requests came in; each one opens its own connection.
+        pub(crate) fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        pub(crate) async fn wait_until_asked(&self, times: usize) {
+            wait_for("a request to the payout host", async || {
+                self.asked() >= times
+            })
+            .await;
+        }
+
+        /// Close every connection, so that the requests waiting here fail now
+        /// instead of after their timeout.
+        pub(crate) fn hang_up(&self) {
+            self.server.abort();
+        }
+    }
+
+    /// Poll until `done` holds.
+    pub(crate) async fn wait_for(what: &str, done: impl AsyncFn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done().await {
+            assert!(Instant::now() < deadline, "waited too long for {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Wait until a payout attempt that was seen running has returned, and so
+    /// has booked its failure and told the buyer.
+    pub(crate) async fn wait_for_attempt_to_end(order_id: uuid::Uuid) {
+        wait_for("the payout attempt to end", async || {
+            PayoutAttempt::begin(order_id).is_some()
+        })
+        .await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_utils::{wait_for, wait_for_attempt_to_end, MuteHost};
     use super::*;
     use crate::app::context::test_utils::{test_settings, TestContextBuilder};
     use crate::app::context::AppContext;
@@ -2614,6 +2786,20 @@ mod tests {
             .filter(|(msg, _)| msg.get_inner_message_kind().id == Some(order_id))
             .map(|(msg, _)| msg.get_inner_message_kind().action.clone())
             .collect()
+    }
+
+    /// How often `buyer` was told that a payout failed. Filtered by the key,
+    /// which every test generates, because the queue is shared.
+    async fn payment_failed_sent_to(buyer: PublicKey) -> usize {
+        MESSAGE_QUEUES
+            .queue_order_msg
+            .read()
+            .await
+            .iter()
+            .filter(|(msg, to)| {
+                *to == buyer && msg.get_inner_message_kind().action == Action::PaymentFailed
+            })
+            .count()
     }
 
     /// Assert a pre-claim payout failure left the order recoverable: the
@@ -4130,6 +4316,57 @@ mod tests {
         assert!(actions.contains(&Action::Rate));
     }
 
+    /// The release runs on the serial message loop, so it must not wait for the
+    /// host in the buyer's LNURL. Nor may
+    /// a crash while it is being asked lose the payout.
+    #[tokio::test]
+    async fn release_action_does_not_wait_for_a_silent_payout_host() {
+        // Arrange
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let seller = Keys::generate().public_key();
+        let buyer = Keys::generate().public_key();
+        let host = MuteHost::silent().await;
+        let mut order = fiat_sent_sell_order(seller, buyer);
+        order.buyer_invoice = Some(host.lnurl.clone());
+        let order = order.create(&pool).await.unwrap();
+
+        // Act
+        let released = timeout(
+            crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+            release_action(
+                &ctx,
+                release_message(order.id, None),
+                &create_unwrapped_message_with_pubkey(seller),
+                &Keys::generate(),
+                &mut StubEscrow,
+            ),
+        )
+        .await;
+
+        // Assert: back while the host is still being asked, with the order
+        // already where the stranded-payout re-drive looks for it.
+        assert!(
+            matches!(released, Ok(Ok(()))),
+            "the handler must not wait for the payout: {released:?}"
+        );
+        host.wait_until_asked(1).await;
+        let left_by_a_crash = crate::db::find_stranded_settled_unpaid(&pool, -1)
+            .await
+            .unwrap();
+        assert!(left_by_a_crash.iter().any(|o| o.id == order.id));
+
+        // The payout does go on, and its failure is booked and reported once.
+        host.hang_up();
+        wait_for_attempt_to_end(order.id).await;
+        assert_payout_failure_recorded(&pool, order.id).await;
+        assert_eq!(payment_failed_sent_to(buyer).await, 1);
+        assert_eq!(host.asked(), 1);
+    }
+
     // ---------------------------------------------------------------
     // handle_buy_child_order / handle_sell_child_order
     // ---------------------------------------------------------------
@@ -4987,6 +5224,343 @@ mod tests {
         assert_payout_failure_recorded(&pool, order_id).await;
 
         server.abort();
+    }
+
+    /// A settled order whose buyer is to be paid at `lnurl`.
+    async fn owed_at(pool: &SqlitePool, buyer: PublicKey, lnurl: &str) -> Order {
+        let mut order = settled_order(Keys::generate().public_key(), buyer);
+        order.buyer_invoice = Some(lnurl.to_string());
+        let order = order.create(pool).await.unwrap();
+        crate::db::test_mark_hold_settled(pool, order.id).await;
+        order
+    }
+
+    /// The release's payout can still be asking the buyer's host when the retry
+    /// job or the re-drive gets to the same order. Both would fail: two counted
+    /// attempts, and the buyer told twice.
+    #[tokio::test]
+    async fn a_second_payout_attempt_is_skipped_while_one_is_running() {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let host = MuteHost::silent().await;
+        let order = owed_at(&pool, buyer, &host.lnurl).await;
+
+        let first = tokio::spawn({
+            let (ctx, order) = (ctx.clone(), order.clone());
+            async move { do_payment(&ctx, order, None).await }
+        });
+        host.wait_until_asked(1).await;
+        let second = timeout(
+            crate::lnurl::LESS_THAN_A_SILENT_HOST_GETS,
+            do_payment(&ctx, order.clone(), None),
+        )
+        .await;
+        host.hang_up();
+        let first = first.await.unwrap();
+
+        assert!(
+            matches!(second, Ok(Ok(()))),
+            "the second attempt must end without asking or waiting: {second:?}"
+        );
+        assert!(first.is_err(), "the first one fails: {first:?}");
+        assert_eq!(host.asked(), 1);
+        assert_payout_failure_recorded(&pool, order.id).await;
+        assert_eq!(payment_failed_sent_to(buyer).await, 1);
+    }
+
+    /// The attempt belongs to the release from the moment it hands the payout
+    /// over. Were it taken by the task, an `add-invoice` handled before the task
+    /// first runs could hold it then, and the payout would be skipped.
+    #[tokio::test]
+    async fn spawn_payment_begins_the_attempt_before_its_task_runs() {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let host = MuteHost::dead().await;
+        let order = owed_at(&pool, buyer, &host.lnurl).await;
+        let id = order.id;
+
+        spawn_payment(&ctx, order, None);
+
+        // No `await` since: on this single-threaded runtime the task cannot
+        // have run yet.
+        assert!(PayoutAttempt::begin(id).is_none());
+        wait_for_attempt_to_end(id).await;
+        assert_eq!(host.asked(), 1);
+        assert_payout_failure_recorded(&pool, id).await;
+    }
+
+    /// The admin RPC runs beside the message loop, so an admin settle can meet
+    /// the buyer replacing the invoice. That payout must not get lost: the retry
+    /// job finds the order, with no attempt counted and nobody told of a failure.
+    #[tokio::test]
+    async fn spawn_payment_leaves_an_order_with_a_busy_attempt_to_the_retry_job() {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let host = MuteHost::dead().await;
+        let order = owed_at(&pool, Keys::generate().public_key(), &host.lnurl).await;
+        let id = order.id;
+        let replacing_the_invoice = PayoutAttempt::begin(id).unwrap();
+
+        spawn_payment(&ctx, order, None);
+
+        wait_for("the order to be left to the retry job", async || {
+            let failed = crate::db::find_failed_payment(&pool).await.unwrap();
+            failed.iter().any(|o| o.id == id && o.payment_attempts == 0)
+        })
+        .await;
+        assert_eq!(host.asked(), 0);
+        assert!(queued_actions_for(id).await.is_empty());
+        drop(replacing_the_invoice);
+    }
+
+    /// Start a payout from a copy of the order read before `meanwhile` ran, and
+    /// check that it does nothing at all: the copy's address would fail, and
+    /// the buyer would hear about a payment they no longer wait for.
+    async fn assert_an_old_copy_is_left_alone(meanwhile: &'static str) {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let host = MuteHost::dead().await;
+        let old_copy = owed_at(&pool, Keys::generate().public_key(), &host.lnurl).await;
+        let id = old_copy.id;
+        sqlx::query(meanwhile).execute(&pool).await.unwrap();
+
+        let result = do_payment(&ctx, old_copy, None).await;
+
+        assert!(result.is_ok(), "nothing has failed: {result:?}");
+        assert_eq!(host.asked(), 0, "the old address must not be asked");
+        let db_order = Order::by_id(&pool, id).await.unwrap().unwrap();
+        assert!(!db_order.failed_payment);
+        assert_eq!(db_order.payment_attempts, 0);
+        assert!(queued_actions_for(id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn do_payment_leaves_an_order_alone_whose_payout_is_claimed_meanwhile() {
+        assert_an_old_copy_is_left_alone(
+            "UPDATE orders SET payout_payment_hash = 'ab', payout_claimed_at = 1700000200",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn do_payment_leaves_an_order_alone_that_is_paid_meanwhile() {
+        assert_an_old_copy_is_left_alone("UPDATE orders SET status = 'success'").await;
+    }
+
+    /// The buyer sent another invoice after the caller had read the order.
+    #[tokio::test]
+    async fn do_payment_asks_the_host_of_the_invoice_the_order_has_now() {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let (old_host, new_host) = (MuteHost::dead().await, MuteHost::dead().await);
+        let old_copy = owed_at(&pool, buyer, &old_host.lnurl).await;
+        let id = old_copy.id;
+        sqlx::query("UPDATE orders SET buyer_invoice = ? WHERE id = ?")
+            .bind(&new_host.lnurl)
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let result = do_payment(&ctx, old_copy, None).await;
+
+        assert!(result.is_err(), "the new host fails too");
+        assert_eq!((old_host.asked(), new_host.asked()), (0, 1));
+        assert_payout_failure_recorded(&pool, id).await;
+        assert_eq!(payment_failed_sent_to(buyer).await, 1);
+    }
+
+    /// If the order cannot be read again, the payout goes on with the caller's
+    /// copy: an `Ok` here would leave a settled order with no failure booked.
+    #[tokio::test]
+    async fn do_payment_goes_on_when_the_order_cannot_be_read_again() {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let host = MuteHost::dead().await;
+        let order = owed_at(&pool, buyer, &host.lnurl).await;
+        let id = order.id;
+        // The re-read needs this column, the failure's record does not.
+        sqlx::query("ALTER TABLE orders RENAME COLUMN payout_payment_hash TO hidden")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(crate::db::find_order_owed_payout(&pool, id).await.is_err());
+
+        let result = do_payment(&ctx, order, None).await;
+
+        sqlx::query("ALTER TABLE orders RENAME COLUMN hidden TO payout_payment_hash")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(result.is_err(), "the buyer was not paid");
+        assert_eq!(host.asked(), 1, "the copy's address is still tried");
+        assert_payout_failure_recorded(&pool, id).await;
+        assert_eq!(payment_failed_sent_to(buyer).await, 1);
+    }
+
+    /// The process dies while the buyer's host is being asked. Nothing is booked
+    /// then, and nothing may keep the re-drive from trying the order again.
+    #[tokio::test]
+    async fn a_payout_cut_off_while_resolving_is_found_and_tried_again() {
+        const GRACE_SECS: i64 = 120;
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        let ctx = build_ctx(&pool);
+        let buyer = Keys::generate().public_key();
+        let host = MuteHost::silent().await;
+        // Settled long before the grace time.
+        let order = owed_at(&pool, buyer, &host.lnurl).await;
+        let start = |order: Order| {
+            let ctx = ctx.clone();
+            tokio::spawn(async move { do_payment(&ctx, order, None).await })
+        };
+
+        let cut_off = start(order.clone());
+        host.wait_until_asked(1).await;
+        cut_off.abort();
+        assert!(cut_off.await.unwrap_err().is_cancelled());
+
+        assert!(queued_actions_for(order.id).await.is_empty());
+        let mut stranded = crate::db::find_stranded_settled_unpaid(&pool, GRACE_SECS)
+            .await
+            .unwrap();
+        assert_eq!(stranded.len(), 1);
+        let found = stranded.remove(0);
+        assert_eq!(found.id, order.id);
+        assert_eq!(found.payment_attempts, 0);
+
+        let redriven = start(found);
+        host.wait_until_asked(2).await;
+        host.hang_up();
+        assert!(redriven.await.unwrap().is_err());
+        assert_payout_failure_recorded(&pool, order.id).await;
+        assert_eq!(payment_failed_sent_to(buyer).await, 1);
+    }
+
+    /// `add_invoice_action` needs an LND client, but not for a settled order.
+    struct UnusedLnd;
+
+    impl crate::app::cancel::CancelLightning for UnusedLnd {
+        fn cancel_hold_invoice<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), MostroError>> + Send + 'a>>
+        {
+            unreachable!("the escrow is settled")
+        }
+
+        fn lookup_invoice_state<'a>(
+            &'a mut self,
+            _hash: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Option<fedimint_tonic_lnd::lnrpc::invoice::InvoiceState>,
+                            MostroError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            unreachable!("the escrow is settled")
+        }
+    }
+
+    /// An address is only checked for its form when the buyer sends it, so a
+    /// dead one shows here: the buyer hears of the first failure, is asked for
+    /// another invoice after the last one, and that invoice starts over.
+    #[tokio::test]
+    async fn a_dead_payout_address_ends_in_a_request_for_another_invoice() {
+        init_global_config();
+        let _policy_lock = crate::lnurl::AllowPrivateLnurlHostsGuard::lock_policy().await;
+        let _allow_private = crate::lnurl::AllowPrivateLnurlHostsGuard::enable();
+        let pool = create_test_pool().await;
+        // The defaults allow no retry at all.
+        let mut settings = test_settings();
+        settings.lightning.payment_attempts = 3;
+        let ctx = TestContextBuilder::new()
+            .with_pool(Arc::new(pool.clone()))
+            .with_settings(settings)
+            .build();
+        let buyer = Keys::generate().public_key();
+        let (dead, next) = (MuteHost::dead().await, MuteHost::dead().await);
+        let mut order = owed_at(&pool, buyer, &dead.lnurl).await;
+        let id = order.id;
+        // What the retry job goes by.
+        let failed_order = async || {
+            let mut failed = crate::db::find_failed_payment(&pool).await.unwrap();
+            assert_eq!(failed.len(), 1);
+            failed.remove(0)
+        };
+
+        for (attempt, told) in [
+            (1, vec![Action::PaymentFailed]),
+            (2, vec![Action::PaymentFailed]),
+            (3, vec![Action::PaymentFailed, Action::AddInvoice]),
+        ] {
+            assert!(do_payment(&ctx, order, None).await.is_err());
+            assert_eq!(queued_actions_for(id).await, told, "attempt {attempt}");
+            order = failed_order().await;
+            assert_eq!(order.payment_attempts, attempt);
+        }
+        assert_eq!(dead.asked(), 3);
+
+        let new_invoice = Payload::PaymentRequest(None, next.lnurl.clone(), None);
+        crate::app::add_invoice::add_invoice_action(
+            &ctx,
+            Message::new_order(
+                Some(id),
+                Some(2),
+                None,
+                Action::AddInvoice,
+                Some(new_invoice),
+            ),
+            &create_unwrapped_message_with_pubkey(buyer),
+            &Keys::generate(),
+            &mut UnusedLnd,
+        )
+        .await
+        .expect("the buyer can answer the request");
+
+        let order = failed_order().await;
+        assert_eq!(order.payment_attempts, 0, "a new invoice starts over");
+        assert!(do_payment(&ctx, order, None).await.is_err());
+        assert_eq!((dead.asked(), next.asked()), (3, 1));
+        assert_eq!(failed_order().await.payment_attempts, 1);
+        assert_eq!(
+            queued_actions_for(id).await,
+            [
+                Action::PaymentFailed,
+                Action::AddInvoice,
+                Action::InvoiceUpdated,
+                Action::PaymentFailed,
+            ]
+        );
     }
 
     /// Produce a real `tokio::time::error::Elapsed` (it has no public
